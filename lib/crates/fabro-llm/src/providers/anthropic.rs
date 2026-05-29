@@ -204,12 +204,12 @@ impl CacheControl {
 // --- Response types ---
 
 #[derive(serde::Deserialize)]
-struct ApiResponse {
-    id:          String,
-    model:       String,
-    content:     Vec<serde_json::Value>,
-    stop_reason: Option<String>,
-    usage:       ApiUsage,
+pub(crate) struct ApiResponse {
+    pub(crate) id:          String,
+    pub(crate) model:       String,
+    pub(crate) content:     Vec<serde_json::Value>,
+    pub(crate) stop_reason: Option<String>,
+    pub(crate) usage:       ApiUsage,
 }
 
 #[derive(serde::Deserialize)]
@@ -217,7 +217,7 @@ struct ApiResponse {
     clippy::struct_field_names,
     reason = "Field names mirror the provider API payload."
 )]
-struct ApiUsage {
+pub(crate) struct ApiUsage {
     input_tokens:                i64,
     output_tokens:               i64,
     #[serde(default)]
@@ -231,7 +231,7 @@ struct CountTokensResponse {
     input_tokens: i64,
 }
 
-fn token_counts_from_api_usage(usage: &ApiUsage) -> TokenCounts {
+pub(crate) fn token_counts_from_api_usage(usage: &ApiUsage) -> TokenCounts {
     // Anthropic does not expose a separate billed thinking/reasoning token
     // count. Thinking tokens are billed as part of `output_tokens`. When
     // Anthropic adds a real thinking token field, wire it through and subtract
@@ -245,7 +245,7 @@ fn token_counts_from_api_usage(usage: &ApiUsage) -> TokenCounts {
     }
 }
 
-fn map_finish_reason(stop_reason: Option<&str>) -> FinishReason {
+pub(crate) fn map_finish_reason(stop_reason: Option<&str>) -> FinishReason {
     match stop_reason {
         Some("end_turn" | "stop_sequence") | None => FinishReason::Stop,
         Some("max_tokens") => FinishReason::Length,
@@ -254,7 +254,7 @@ fn map_finish_reason(stop_reason: Option<&str>) -> FinishReason {
     }
 }
 
-fn parse_content_block(block: &serde_json::Value) -> Option<ContentPart> {
+pub(crate) fn parse_content_block(block: &serde_json::Value) -> Option<ContentPart> {
     match block.get("type")?.as_str()? {
         "text" => Some(ContentPart::text(block.get("text")?.as_str()?)),
         "tool_use" => Some(ContentPart::ToolCall(ToolCall::new(
@@ -522,7 +522,7 @@ fn apply_response_format(
 /// When `response_format` uses `JsonSchema` mode, the model responds with a
 /// `tool_use` block for our synthetic tool. We extract its arguments as a JSON
 /// text string.
-fn convert_synthetic_tool_to_text(content_parts: Vec<ContentPart>) -> Vec<ContentPart> {
+pub(crate) fn convert_synthetic_tool_to_text(content_parts: Vec<ContentPart>) -> Vec<ContentPart> {
     content_parts
         .into_iter()
         .map(|part| match &part {
@@ -535,7 +535,7 @@ fn convert_synthetic_tool_to_text(content_parts: Vec<ContentPart>) -> Vec<Conten
 }
 
 /// Check if the request uses `JsonSchema` `response_format`.
-fn uses_json_schema_format(request: &Request) -> bool {
+pub(crate) fn uses_json_schema_format(request: &Request) -> bool {
     request
         .response_format
         .as_ref()
@@ -545,7 +545,7 @@ fn uses_json_schema_format(request: &Request) -> bool {
 /// Convert a streaming event for `JsonSchema` mode: `tool_use` events for the
 /// synthetic tool become text events, and the Finish event gets its content
 /// parts and `finish_reason` adjusted.
-fn convert_stream_event_for_json_schema(event: StreamEvent) -> StreamEvent {
+pub(crate) fn convert_stream_event_for_json_schema(event: StreamEvent) -> StreamEvent {
     match event {
         StreamEvent::ToolCallStart { tool_call } if tool_call.name == SYNTHETIC_TOOL_NAME => {
             StreamEvent::TextStart { text_id: None }
@@ -731,10 +731,13 @@ enum ContentBlockKind {
 }
 
 /// Accumulated state across SSE events during streaming.
-struct StreamAccumulator {
+pub(crate) struct StreamAccumulator {
     id:                String,
     model:             String,
     /// Configured provider name stamped into the final `Response.provider`.
+    /// The Anthropic SSE event payloads are identical across the Anthropic API
+    /// and Bedrock's Anthropic models, so the same accumulator serves both —
+    /// only this stamped name differs (e.g. "anthropic", "bedrock", "kimi").
     provider:          String,
     content_parts:     Vec<ContentPart>,
     usage:             TokenCounts,
@@ -752,7 +755,7 @@ struct StreamAccumulator {
 }
 
 impl StreamAccumulator {
-    fn new(rate_limit: Option<RateLimitInfo>, provider: String) -> Self {
+    pub(crate) fn new(rate_limit: Option<RateLimitInfo>, provider: String) -> Self {
         Self {
             id: String::new(),
             model: String::new(),
@@ -1035,7 +1038,7 @@ fn process_sse_event(
     }
 }
 
-fn process_sse_event_for_provider(
+pub(crate) fn process_sse_event_for_provider(
     event_type: &str,
     data: &serde_json::Value,
     acc: &mut StreamAccumulator,
@@ -1196,13 +1199,57 @@ fn merge_provider_options(
     body
 }
 
-/// Build an Anthropic API request and HTTP request builder for the given
-/// unified request.
-async fn build_api_request(
-    adapter: &Adapter,
+/// Which API a request body is destined for.
+///
+/// The Anthropic-direct API keeps the `model` field in the body and relies on
+/// the `anthropic-version` HTTP header. Bedrock's `InvokeModel` puts the model
+/// id in the URL path and carries `anthropic_version` in the body instead, so
+/// the body must drop `model` and add `anthropic_version`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyTarget {
+    Anthropic,
+    Bedrock,
+}
+
+/// Build the Anthropic Messages request body as a JSON value, shaped for the
+/// given target API.
+///
+/// This is the provider-agnostic core of request construction (message and
+/// tool translation, `response_format` handling, prompt-cache annotations, and
+/// thinking/effort resolution), shared by the Anthropic-direct adapter and the
+/// Bedrock adapter. HTTP headers and authentication are the caller's job.
+pub(crate) async fn build_anthropic_body(
+    catalog: Option<&Catalog>,
+    request: &Request,
+    target: BodyTarget,
+    stream: bool,
+) -> serde_json::Value {
+    let api_request = build_api_request_struct(catalog, request, stream).await;
+    let mut body = merge_provider_options(&api_request, request.provider_options.as_ref());
+    if target == BodyTarget::Bedrock {
+        if let Some(obj) = body.as_object_mut() {
+            // Bedrock takes the model id in the URL and requires the version in
+            // the body rather than the `anthropic-version` header.
+            obj.remove("model");
+            obj.insert(
+                "anthropic_version".to_string(),
+                serde_json::Value::String("bedrock-2023-05-31".to_string()),
+            );
+        }
+    }
+    body
+}
+
+/// Build the typed Anthropic `ApiRequest` from a unified request.
+///
+/// The translation core extracted from [`build_api_request`] so it can be
+/// reused both for the Anthropic-direct HTTP request and for the shared
+/// [`build_anthropic_body`] used by the Bedrock adapter.
+async fn build_api_request_struct(
+    catalog: Option<&Catalog>,
     request: &Request,
     stream: bool,
-) -> (ApiRequest, fabro_http::RequestBuilder) {
+) -> ApiRequest {
     let (system, other_messages) = extract_system_prompt(&request.messages);
     let mut api_messages = translate_messages(&other_messages).await;
 
@@ -1222,7 +1269,7 @@ async fn build_api_request(
         request.tools.as_ref().map(|t| translate_tools(t))
     };
 
-    let model_info = common::catalog_model(adapter.catalog.as_deref(), &request.model);
+    let model_info = common::catalog_model(catalog, &request.model);
     let supports_prompt_cache = model_info.is_some_and(|m| m.features.prompt_cache);
     let auto_cache =
         supports_prompt_cache && is_auto_cache_enabled(request.provider_options.as_ref());
@@ -1307,10 +1354,8 @@ async fn build_api_request(
         output_config = None;
     }
 
-    let is_fast = request.speed == Some(Speed::Fast);
-
-    let api_request = ApiRequest {
-        model: common::api_model_id(adapter.catalog.as_deref(), &request.model),
+    ApiRequest {
+        model: common::api_model_id(catalog, &request.model),
         messages: api_messages,
         max_tokens: resolved_max_tokens,
         system: system_value,
@@ -1328,7 +1373,24 @@ async fn build_api_request(
             .map(str::to_string),
         metadata: request.metadata.clone(),
         stream,
-    };
+    }
+}
+
+/// Build an Anthropic API request and HTTP request builder for the given
+/// unified request.
+async fn build_api_request(
+    adapter: &Adapter,
+    request: &Request,
+    stream: bool,
+) -> (ApiRequest, fabro_http::RequestBuilder) {
+    let api_request = build_api_request_struct(adapter.catalog.as_deref(), request, stream).await;
+
+    // Recompute the values the header logic needs (cheap, pure catalog lookups).
+    let model_info = common::catalog_model(adapter.catalog.as_deref(), &request.model);
+    let supports_prompt_cache = model_info.is_some_and(|m| m.features.prompt_cache);
+    let auto_cache =
+        supports_prompt_cache && is_auto_cache_enabled(request.provider_options.as_ref());
+    let is_fast = request.speed == Some(Speed::Fast);
 
     let url = adapter.messages_url();
     let mut req_builder = adapter.http.client.post(&url);
