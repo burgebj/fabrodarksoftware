@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod anthropic_wire;
 pub mod common;
 pub mod fabro_server;
 pub mod gemini;
