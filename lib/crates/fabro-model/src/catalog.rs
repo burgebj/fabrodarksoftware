@@ -1293,6 +1293,12 @@ fn adapter_defaults(adapter: AdapterKind) -> AdapterDefaults {
             agent_profile:  AgentProfileKind::Gemini,
             billing_policy: BillingPolicy::Gemini,
         },
+        // Bedrock hosts Anthropic-family models, so it shares the Anthropic
+        // agent profile and billing policy by default.
+        AdapterKind::Bedrock => AdapterDefaults {
+            agent_profile:  AgentProfileKind::Anthropic,
+            billing_policy: BillingPolicy::Anthropic,
+        },
     }
 }
 
