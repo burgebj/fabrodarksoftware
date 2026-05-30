@@ -1199,45 +1199,22 @@ fn merge_provider_options(
     body
 }
 
-/// Which API a request body is destined for.
-///
-/// The Anthropic-direct API keeps the `model` field in the body and relies on
-/// the `anthropic-version` HTTP header. Bedrock's `InvokeModel` puts the model
-/// id in the URL path and carries `anthropic_version` in the body instead, so
-/// the body must drop `model` and add `anthropic_version`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BodyTarget {
-    Anthropic,
-    Bedrock,
-}
-
-/// Build the Anthropic Messages request body as a JSON value, shaped for the
-/// given target API.
+/// Build the Anthropic Messages request body as a JSON value.
 ///
 /// This is the provider-agnostic core of request construction (message and
 /// tool translation, `response_format` handling, prompt-cache annotations, and
-/// thinking/effort resolution), shared by the Anthropic-direct adapter and the
-/// Bedrock adapter. HTTP headers and authentication are the caller's job.
+/// thinking/effort resolution). The Anthropic-direct adapter builds its body
+/// and HTTP headers inline; this entry point is for other adapters (Bedrock)
+/// that speak the same body shape but attach their own transport, headers, and
+/// authentication. The returned body includes the `model` field; callers that
+/// carry the model elsewhere (Bedrock's URL path) remove it themselves.
 pub(crate) async fn build_anthropic_body(
     catalog: Option<&Catalog>,
     request: &Request,
-    target: BodyTarget,
     stream: bool,
 ) -> serde_json::Value {
     let api_request = build_api_request_struct(catalog, request, stream).await;
-    let mut body = merge_provider_options(&api_request, request.provider_options.as_ref());
-    if target == BodyTarget::Bedrock {
-        if let Some(obj) = body.as_object_mut() {
-            // Bedrock takes the model id in the URL and requires the version in
-            // the body rather than the `anthropic-version` header.
-            obj.remove("model");
-            obj.insert(
-                "anthropic_version".to_string(),
-                serde_json::Value::String("bedrock-2023-05-31".to_string()),
-            );
-        }
-    }
-    body
+    merge_provider_options(&api_request, request.provider_options.as_ref())
 }
 
 /// Build the typed Anthropic `ApiRequest` from a unified request.
