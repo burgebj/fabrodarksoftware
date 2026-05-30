@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fabro_auth::ApiKeyHeader;
-use fabro_model::{AdapterKind, Catalog};
+use fabro_model::{AdapterKind, AuthScheme, Catalog};
 
 use crate::error::Error;
 use crate::provider::ProviderAdapter;
@@ -203,14 +203,39 @@ pub fn factory_for(adapter_kind: AdapterKind) -> AdapterFactory {
     }
 }
 
-// Replaced with the real Bedrock factory in a later step; this stub keeps the
-// registry exhaustive while the adapter is being built incrementally.
 fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Error> {
-    let _ = config;
-    Err(Error::Configuration {
-        message: "bedrock adapter not yet wired".to_string(),
+    let region = config.region.clone().ok_or_else(|| Error::Configuration {
+        message: format!("bedrock provider '{}' requires a region", config.provider_id),
         source:  None,
-    })
+    })?;
+    let scheme = config.auth_scheme.unwrap_or(AuthScheme::AwsSigv4);
+    let adapter = match scheme {
+        AuthScheme::BedrockApiKey => {
+            let token = match config.auth_header {
+                Some(ApiKeyHeader::Bearer(value)) => value,
+                Some(ApiKeyHeader::Custom { value, .. }) => value,
+                None => {
+                    return Err(Error::Configuration {
+                        message: format!(
+                            "bedrock provider '{}' uses bedrock_api_key but no credential \
+                             resolved",
+                            config.provider_id
+                        ),
+                        source:  None,
+                    });
+                }
+            };
+            providers::BedrockAdapter::new_api_key(token, region)?
+        }
+        // SigV4 resolves the AWS credential chain lazily on first request, so
+        // the synchronous factory stays sync.
+        AuthScheme::AwsSigv4 => providers::BedrockAdapter::new_sigv4_lazy(region)?,
+    };
+    let mut adapter = adapter.with_name(config.provider_id);
+    if let Some(catalog) = config.catalog {
+        adapter = adapter.with_catalog(catalog);
+    }
+    Ok(Arc::new(adapter))
 }
 
 #[cfg(test)]
@@ -353,6 +378,64 @@ mod tests {
             adapter.http.default_headers.get("x-portkey-api-key"),
             Some(&"resolved-portkey-key".to_string()),
         );
+    }
+
+    #[test]
+    fn bedrock_factory_api_key_mode() {
+        let config = AdapterConfig {
+            provider_id:   "bedrock".to_string(),
+            auth_header:   Some(ApiKeyHeader::Bearer("tok".to_string())),
+            base_url:      None,
+            extra_headers: HashMap::new(),
+            codex_mode:    false,
+            org_id:        None,
+            project_id:    None,
+            catalog:       None,
+            region:        Some("us-east-1".to_string()),
+            auth_scheme:   Some(AuthScheme::BedrockApiKey),
+        };
+        let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
+        assert_eq!(adapter.name(), "bedrock");
+    }
+
+    #[test]
+    fn bedrock_factory_sigv4_mode_defaults_and_builds() {
+        let config = AdapterConfig {
+            provider_id:   "bedrock".to_string(),
+            auth_header:   None,
+            base_url:      None,
+            extra_headers: HashMap::new(),
+            codex_mode:    false,
+            org_id:        None,
+            project_id:    None,
+            catalog:       None,
+            region:        Some("eu-west-1".to_string()),
+            // No scheme set: defaults to aws_sigv4. Lazy resolution means no AWS
+            // call happens at construction.
+            auth_scheme:   None,
+        };
+        let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
+        assert_eq!(adapter.name(), "bedrock");
+    }
+
+    #[test]
+    fn bedrock_factory_errors_without_region() {
+        let config = AdapterConfig {
+            provider_id:   "bedrock".to_string(),
+            auth_header:   None,
+            base_url:      None,
+            extra_headers: HashMap::new(),
+            codex_mode:    false,
+            org_id:        None,
+            project_id:    None,
+            catalog:       None,
+            region:        None,
+            auth_scheme:   Some(AuthScheme::AwsSigv4),
+        };
+        let Err(err) = factory_for(AdapterKind::Bedrock)(config) else {
+            panic!("expected missing-region error");
+        };
+        assert!(err.to_string().contains("region"));
     }
 
     #[test]
