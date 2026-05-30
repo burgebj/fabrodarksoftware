@@ -8,10 +8,14 @@
 //! step). Region is provider-level and derives both the base URL and the
 //! signing region.
 
+mod sigv4;
+
 use std::sync::Arc;
 
 use fabro_model::Catalog;
+use tokio::sync::OnceCell;
 
+use self::sigv4::Sigv4Signer;
 use crate::error::Error;
 use crate::provider::{ProviderAdapter, StreamEventStream};
 use crate::providers::anthropic;
@@ -45,7 +49,12 @@ fn validate_region(region: &str) -> Result<(), Error> {
 pub(crate) enum BedrockAuth {
     /// Long-lived Bedrock API key, sent as an `Authorization: Bearer` token.
     ApiKey(String),
-    // SigV4 variants are added in the SigV4 phase.
+    /// SigV4 with an already-resolved signer.
+    Sigv4(Sigv4Signer),
+    /// SigV4 where credentials are resolved from the AWS default chain on first
+    /// use and cached. Lets the synchronous adapter factory defer the async
+    /// chain resolution to request time.
+    Sigv4Lazy(OnceCell<Sigv4Signer>),
 }
 
 /// Provider adapter for Amazon Bedrock (Anthropic-family models).
@@ -75,6 +84,43 @@ impl Adapter {
             http: HttpApi::new_optional(None, base_url.clone()),
             base_url,
             auth: BedrockAuth::ApiKey(token.into()),
+            catalog: None,
+        })
+    }
+
+    /// Construct an adapter from an already-resolved SigV4 signer (used in
+    /// tests and when credentials are supplied explicitly).
+    pub(crate) fn new_sigv4_with_signer(
+        region: impl Into<String>,
+        signer: Sigv4Signer,
+    ) -> Result<Self, Error> {
+        Self::with_auth(region, BedrockAuth::Sigv4(signer))
+    }
+
+    /// Construct a SigV4 adapter that resolves credentials from the AWS default
+    /// chain lazily, on the first request. The factory uses this so it can stay
+    /// synchronous.
+    pub fn new_sigv4_lazy(region: impl Into<String>) -> Result<Self, Error> {
+        Self::with_auth(region, BedrockAuth::Sigv4Lazy(OnceCell::new()))
+    }
+
+    /// Construct a SigV4 adapter, resolving the AWS default credential chain
+    /// immediately.
+    pub async fn new_sigv4(region: impl Into<String>) -> Result<Self, Error> {
+        let signer = Sigv4Signer::from_default_chain().await?;
+        Self::new_sigv4_with_signer(region, signer)
+    }
+
+    fn with_auth(region: impl Into<String>, auth: BedrockAuth) -> Result<Self, Error> {
+        let region = region.into();
+        validate_region(&region)?;
+        let base_url = Self::base_url_for(&region);
+        Ok(Self {
+            provider_name: "bedrock".to_string(),
+            region,
+            http: HttpApi::new_optional(None, base_url.clone()),
+            base_url,
+            auth,
             catalog: None,
         })
     }
@@ -121,13 +167,23 @@ impl Adapter {
             );
         }
         let url = self.invoke_url(&model_id, stream);
-        let mut req = self.http.client.post(&url);
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| Error::Configuration {
+            message: format!("failed to serialize bedrock request body: {e}"),
+            source:  None,
+        })?;
+        let req = self
+            .http
+            .client
+            .post(&url)
+            .header("content-type", "application/json");
         match &self.auth {
-            BedrockAuth::ApiKey(token) => {
-                req = req.bearer_auth(token);
+            BedrockAuth::ApiKey(token) => Ok(req.bearer_auth(token).body(body_bytes)),
+            BedrockAuth::Sigv4(signer) => signer.sign_post(req, &self.region, &url, &body_bytes),
+            BedrockAuth::Sigv4Lazy(cell) => {
+                let signer = cell.get_or_try_init(Sigv4Signer::from_default_chain).await?;
+                signer.sign_post(req, &self.region, &url, &body_bytes)
             }
         }
-        Ok(req.json(&body))
     }
 
     /// Parse a blocking `InvokeModel` response body into a unified `Response`.
@@ -300,6 +356,36 @@ mod tests {
         assert_eq!(resp.usage.input_tokens, 3);
         assert_eq!(resp.usage.output_tokens, 5);
         assert_eq!(resp.finish_reason, FinishReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn sigv4_adapter_signs_request_headers() {
+        let server = MockServer::start_async().await;
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/model/anthropic.claude-sonnet-4-6/invoke")
+                .header_exists("authorization")
+                .header_exists("x-amz-date");
+            then.status(200).json_body(serde_json::json!({
+                "id": "m",
+                "model": "anthropic.claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }));
+        });
+
+        // Static signer avoids needing real AWS credentials in the test.
+        let signer = Sigv4Signer::from_static("AKID", "SECRET", None);
+        let mut adapter = Adapter::new_sigv4_with_signer("us-east-1", signer).unwrap();
+        adapter.base_url = server.base_url();
+
+        let resp = adapter
+            .complete(&make_request("anthropic.claude-sonnet-4-6"))
+            .await
+            .unwrap();
+        mock.assert_async().await;
+        assert_eq!(resp.provider, "bedrock");
     }
 
     #[tokio::test]
