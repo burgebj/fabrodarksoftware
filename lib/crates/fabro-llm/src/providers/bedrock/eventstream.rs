@@ -9,6 +9,7 @@
 
 use aws_smithy_eventstream::frame::{DecodedFrame, MessageFrameDecoder};
 use aws_smithy_types::event_stream::Message;
+use aws_smithy_types::str_bytes::StrBytes;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::BytesMut;
@@ -95,7 +96,7 @@ fn header_str<'a>(message: &'a Message, name: &str) -> Option<&'a str> {
         .iter()
         .find(|header| header.name().as_str() == name)
         .and_then(|header| header.value().as_string().ok())
-        .map(aws_smithy_types::str_bytes::StrBytes::as_str)
+        .map(StrBytes::as_str)
 }
 
 #[cfg(test)]

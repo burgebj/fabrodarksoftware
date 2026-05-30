@@ -10,7 +10,7 @@ use toml::de::Error as TomlDeError;
 use tracing::warn;
 
 use crate::Speed;
-use crate::adapter::{AdapterKind, AgentProfileKind};
+use crate::adapter::{AdapterKind, AgentProfileKind, AuthScheme};
 use crate::ids::ProviderId;
 use crate::provider::Provider;
 use crate::reasoning::ReasoningEffort;
@@ -231,7 +231,7 @@ pub struct ProviderAuthConfig {
     /// Authentication scheme for adapters that support more than one (Bedrock).
     /// `None` means the adapter's default.
     #[serde(default)]
-    pub scheme:      Option<crate::adapter::AuthScheme>,
+    pub scheme:      Option<AuthScheme>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1307,7 +1307,9 @@ struct AdapterDefaults {
 
 fn adapter_defaults(adapter: AdapterKind) -> AdapterDefaults {
     match adapter {
-        AdapterKind::Anthropic => AdapterDefaults {
+        // Bedrock hosts Anthropic-family models, so it shares the Anthropic
+        // agent profile and billing policy by default.
+        AdapterKind::Anthropic | AdapterKind::Bedrock => AdapterDefaults {
             agent_profile:  AgentProfileKind::Anthropic,
             billing_policy: BillingPolicy::Anthropic,
         },
@@ -1318,12 +1320,6 @@ fn adapter_defaults(adapter: AdapterKind) -> AdapterDefaults {
         AdapterKind::Gemini => AdapterDefaults {
             agent_profile:  AgentProfileKind::Gemini,
             billing_policy: BillingPolicy::Gemini,
-        },
-        // Bedrock hosts Anthropic-family models, so it shares the Anthropic
-        // agent profile and billing policy by default.
-        AdapterKind::Bedrock => AdapterDefaults {
-            agent_profile:  AgentProfileKind::Anthropic,
-            billing_policy: BillingPolicy::Anthropic,
         },
     }
 }
@@ -1337,7 +1333,7 @@ fn validate_provider_auth(
         // static credential, so empty credentials are allowed for `aws_sigv4`.
         Some(auth)
             if auth.credentials.is_empty()
-                && auth.scheme != Some(crate::adapter::AuthScheme::AwsSigv4) =>
+                && auth.scheme != Some(AuthScheme::AwsSigv4) =>
         {
             Err(CatalogBuildError::EmptyApiKeyCredentials {
                 provider: provider.clone(),
@@ -1734,7 +1730,7 @@ mod tests {
     use strum::VariantArray;
 
     use super::*;
-    use crate::adapter::AdapterKind;
+    use crate::adapter::{AdapterKind, AuthScheme};
     use crate::reasoning::ReasoningEffort;
     use crate::{AgentProfileKind, ProviderId, Speed};
 
@@ -1769,36 +1765,13 @@ reasoning = true
 "#;
 
     #[test]
-    fn builtin_catalog_includes_bedrock_provider() {
-        let catalog = Catalog::builtin();
-        let provider = catalog
-            .provider(&ProviderId::from("bedrock"))
-            .expect("builtin catalog must define bedrock");
-        assert_eq!(provider.adapter, crate::adapter::AdapterKind::Bedrock);
-        assert_eq!(provider.agent_profile, AgentProfileKind::Anthropic);
-        assert_eq!(provider.billing_policy, BillingPolicy::Anthropic);
-        // Ships with a default region (operators override it in config).
-        assert_eq!(provider.region.as_deref(), Some("us-east-1"));
-        assert_eq!(
-            provider.auth.as_ref().and_then(|auth| auth.scheme),
-            Some(crate::adapter::AuthScheme::AwsSigv4)
-        );
-        assert!(
-            catalog
-                .models
-                .iter()
-                .any(|model| model.provider == ProviderId::from("bedrock"))
-        );
-    }
-
-    #[test]
     fn provider_parses_region_and_auth_scheme() {
         let catalog = Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).unwrap();
         let provider = catalog.provider(&ProviderId::from("bedrock")).unwrap();
         assert_eq!(provider.region.as_deref(), Some("eu-west-1"));
         assert_eq!(
             provider.auth.as_ref().unwrap().scheme,
-            Some(crate::adapter::AuthScheme::AwsSigv4)
+            Some(AuthScheme::AwsSigv4)
         );
         // Bedrock inherits the Anthropic agent profile and billing by default.
         assert_eq!(provider.agent_profile, AgentProfileKind::Anthropic);

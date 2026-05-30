@@ -1016,7 +1016,7 @@ mod tests {
         let mut settings = LlmCatalogSettings::default();
         settings
             .providers
-            .insert("bedrock".to_string(), ProviderCatalogSettings {
+            .insert("customgw".to_string(), ProviderCatalogSettings {
                 display_name: Some("Bedrock".to_string()),
                 adapter: Some("openai_compatible".to_string()),
                 base_url: Some("https://example.invalid/v1".to_string()),
@@ -1026,7 +1026,7 @@ mod tests {
         let catalog = Catalog::from_builtin_with_overrides(&settings).unwrap();
         let args = AgentArgs {
             prompt:        "test".to_string(),
-            provider:      Some("bedrock".to_string()),
+            provider:      Some("customgw".to_string()),
             model:         None,
             permissions:   None,
             auto_approve:  false,
@@ -1037,7 +1037,7 @@ mod tests {
         };
 
         let provider_id = parse_provider(&args).unwrap();
-        assert_eq!(provider_id, ProviderId::new("bedrock"));
+        assert_eq!(provider_id, ProviderId::new("customgw"));
         assert_eq!(
             profile_kind_for_provider(&catalog, &provider_id, None).unwrap(),
             AgentProfileKind::OpenAi
@@ -1049,7 +1049,7 @@ mod tests {
         let mut settings = LlmCatalogSettings::default();
         settings
             .providers
-            .insert("bedrock".to_string(), ProviderCatalogSettings {
+            .insert("customgw".to_string(), ProviderCatalogSettings {
                 display_name: Some("Bedrock".to_string()),
                 adapter: Some("openai_compatible".to_string()),
                 base_url: Some("https://example.invalid/v1".to_string()),
@@ -1058,8 +1058,8 @@ mod tests {
             });
         settings
             .models
-            .insert("bedrock-claude".to_string(), ModelCatalogSettings {
-                provider: Some("bedrock".to_string()),
+            .insert("customgw-claude".to_string(), ModelCatalogSettings {
+                provider: Some("customgw".to_string()),
                 display_name: Some("Bedrock Claude".to_string()),
                 family: Some("claude".to_string()),
                 default: Some(true),
@@ -1080,7 +1080,7 @@ mod tests {
         let args = AgentArgs {
             prompt:        "test".to_string(),
             provider:      None,
-            model:         Some("bedrock-claude".to_string()),
+            model:         Some("customgw-claude".to_string()),
             permissions:   None,
             auto_approve:  false,
             debug:         false,
@@ -1091,7 +1091,7 @@ mod tests {
 
         assert_eq!(
             resolve_provider_id(&catalog, &args).unwrap(),
-            ProviderId::new("bedrock")
+            ProviderId::new("customgw")
         );
     }
 
@@ -1100,7 +1100,7 @@ mod tests {
         let mut settings = LlmCatalogSettings::default();
         settings
             .providers
-            .insert("bedrock".to_string(), ProviderCatalogSettings {
+            .insert("customgw".to_string(), ProviderCatalogSettings {
                 display_name: Some("Bedrock".to_string()),
                 adapter: Some("openai_compatible".to_string()),
                 base_url: Some("https://example.invalid/v1".to_string()),
@@ -1123,7 +1123,7 @@ mod tests {
 
         assert_eq!(
             resolve_provider_id(&catalog, &args).unwrap(),
-            ProviderId::new("bedrock")
+            ProviderId::new("customgw")
         );
     }
 
@@ -1132,7 +1132,7 @@ mod tests {
         let mut settings = LlmCatalogSettings::default();
         settings
             .providers
-            .insert("bedrock".to_string(), ProviderCatalogSettings {
+            .insert("customgw".to_string(), ProviderCatalogSettings {
                 display_name: Some("Bedrock".to_string()),
                 adapter: Some("openai_compatible".to_string()),
                 base_url: Some("https://example.invalid/v1".to_string()),
@@ -1141,8 +1141,8 @@ mod tests {
             });
         settings
             .models
-            .insert("bedrock-claude".to_string(), ModelCatalogSettings {
-                provider: Some("bedrock".to_string()),
+            .insert("customgw-claude".to_string(), ModelCatalogSettings {
+                provider: Some("customgw".to_string()),
                 display_name: Some("Bedrock Claude".to_string()),
                 family: Some("claude".to_string()),
                 default: Some(true),
@@ -1165,8 +1165,8 @@ mod tests {
         assert_eq!(
             profile_kind_for_provider(
                 &catalog,
-                &ProviderId::new("bedrock"),
-                Some("bedrock-claude")
+                &ProviderId::new("customgw"),
+                Some("customgw-claude")
             )
             .unwrap(),
             AgentProfileKind::Anthropic
@@ -1178,7 +1178,7 @@ mod tests {
         let mut settings = LlmCatalogSettings::default();
         settings
             .providers
-            .insert("bedrock".to_string(), ProviderCatalogSettings {
+            .insert("customgw".to_string(), ProviderCatalogSettings {
                 display_name: Some("Bedrock".to_string()),
                 adapter: Some("openai_compatible".to_string()),
                 base_url: Some("https://example.invalid/v1".to_string()),
@@ -1186,12 +1186,12 @@ mod tests {
                 ..ProviderCatalogSettings::default()
             });
         let catalog = Catalog::from_builtin_with_overrides(&settings).unwrap();
-        let provider_id = ProviderId::new("bedrock");
+        let provider_id = ProviderId::new("customgw");
 
-        let model_id = summarizer_model_id(&provider_id, &catalog, "bedrock-claude-sonnet-4-6");
+        let model_id = summarizer_model_id(&provider_id, &catalog, "customgw-claude-sonnet-4-6");
 
         assert_eq!(model_id.provider(), &provider_id);
-        assert_eq!(model_id.model_id(), "bedrock-claude-sonnet-4-6");
+        assert_eq!(model_id.model_id(), "customgw-claude-sonnet-4-6");
     }
 
     #[test]
@@ -1199,7 +1199,7 @@ mod tests {
         let mut settings = LlmCatalogSettings::default();
         settings
             .providers
-            .insert("bedrock".to_string(), ProviderCatalogSettings {
+            .insert("customgw".to_string(), ProviderCatalogSettings {
                 display_name: Some("Bedrock".to_string()),
                 adapter: Some("openai_compatible".to_string()),
                 base_url: Some("https://example.invalid/v1".to_string()),
@@ -1207,12 +1207,12 @@ mod tests {
                 ..ProviderCatalogSettings::default()
             });
         let catalog = Catalog::from_builtin_with_overrides(&settings).unwrap();
-        let provider_id = ProviderId::new("bedrock");
+        let provider_id = ProviderId::new("customgw");
 
-        let model_id = summarizer_model_id(&provider_id, &catalog, "bedrock-claude-sonnet-4-6");
+        let model_id = summarizer_model_id(&provider_id, &catalog, "customgw-claude-sonnet-4-6");
 
         assert_eq!(model_id.provider(), &provider_id);
-        assert_eq!(model_id.model_id(), "bedrock-claude-sonnet-4-6");
+        assert_eq!(model_id.model_id(), "customgw-claude-sonnet-4-6");
     }
 
     // subagent tool registration tests

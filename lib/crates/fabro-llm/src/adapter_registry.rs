@@ -211,19 +211,17 @@ fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Erro
     let scheme = config.auth_scheme.unwrap_or(AuthScheme::AwsSigv4);
     let adapter = match scheme {
         AuthScheme::BedrockApiKey => {
-            let token = match config.auth_header {
-                Some(ApiKeyHeader::Bearer(value)) => value,
-                Some(ApiKeyHeader::Custom { value, .. }) => value,
-                None => {
-                    return Err(Error::Configuration {
-                        message: format!(
-                            "bedrock provider '{}' uses bedrock_api_key but no credential \
-                             resolved",
-                            config.provider_id
-                        ),
-                        source:  None,
-                    });
-                }
+            let Some(
+                ApiKeyHeader::Bearer(token) | ApiKeyHeader::Custom { value: token, .. },
+            ) = config.auth_header
+            else {
+                return Err(Error::Configuration {
+                    message: format!(
+                        "bedrock provider '{}' uses bedrock_api_key but no credential resolved",
+                        config.provider_id
+                    ),
+                    source:  None,
+                });
             };
             providers::BedrockAdapter::new_api_key(token, region)?
         }

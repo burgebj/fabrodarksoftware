@@ -14,7 +14,9 @@ mod sigv4;
 use std::sync::Arc;
 
 use fabro_model::Catalog;
+use futures::stream;
 use tokio::sync::OnceCell;
+use tokio::time;
 
 use self::sigv4::Sigv4Signer;
 use crate::error::{Error, error_from_status_code};
@@ -309,7 +311,7 @@ impl ProviderAdapter for Adapter {
             done:                false,
         };
 
-        let stream = futures::stream::unfold(state, |mut state| async move {
+        let stream = stream::unfold(state, |mut state| async move {
             loop {
                 // Drain already-decoded events first.
                 if let Some(event) = state.pending.pop_front() {
@@ -326,9 +328,7 @@ impl ProviderAdapter for Adapter {
 
                 // Pull the next raw event-stream chunk.
                 let chunk = match state.stream_read_timeout {
-                    Some(timeout) => match tokio::time::timeout(timeout, state.response.chunk())
-                        .await
-                    {
+                    Some(timeout) => match time::timeout(timeout, state.response.chunk()).await {
                         Ok(result) => result,
                         Err(_) => {
                             return Some((
