@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fabro_model::catalog::CatalogProvider;
-use fabro_model::{ApiKeyHeaderPolicy, Catalog, CredentialRef, HeaderValueRef, ProviderId};
+use fabro_model::{
+    ApiKeyHeaderPolicy, AuthScheme, Catalog, CredentialRef, HeaderValueRef, ProviderId,
+};
 use fabro_static::EnvVars;
 use fabro_vault::{SecretType, Vault};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -209,6 +211,25 @@ impl CredentialResolver {
                 .api_credential_from_provider_auth(&vault, catalog_provider, catalog)
                 .map(ResolvedCredential::Api);
         }
+        // Bedrock SigV4 providers authenticate with the AWS credential chain at
+        // request time rather than a static secret, so they resolve to a
+        // credential with no auth header; the adapter signs each request.
+        if catalog_provider.auth.as_ref().and_then(|auth| auth.scheme)
+            == Some(AuthScheme::AwsSigv4)
+        {
+            let vault = self.vault.read().await;
+            let extra_headers =
+                self.resolved_extra_headers_for_catalog(&vault, &provider_id, catalog)?;
+            return Ok(ResolvedCredential::Api(ApiCredential {
+                provider: provider_id.clone(),
+                auth_header: None,
+                extra_headers,
+                base_url: Self::provider_base_url_for_catalog(&provider_id, catalog),
+                codex_mode: false,
+                org_id: None,
+                project_id: None,
+            }));
+        }
         let initial_secret = {
             let vault = self.vault.read().await;
             self.find_credential(&vault, catalog_provider)?
@@ -303,6 +324,11 @@ impl CredentialResolver {
                 .resolved_extra_headers_for_catalog(vault, &provider.id, catalog)
                 .is_ok();
         };
+        // SigV4 providers rely on the AWS credential chain, not a static secret,
+        // so treat them as configured whenever the provider is declared.
+        if auth.scheme == Some(AuthScheme::AwsSigv4) {
+            return true;
+        }
         auth.credentials.iter().any(|credential_ref| {
             self.credential_from_ref(vault, &provider.id, credential_ref)
                 .is_ok_and(|credential| credential.is_some())
@@ -577,6 +603,38 @@ mod tests {
             api.base_url.as_deref(),
             Some("https://chatgpt.com/backend-api/codex")
         );
+    }
+
+    #[tokio::test]
+    async fn sigv4_provider_resolves_to_credential_without_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::load(dir.path().join("secrets.json")).unwrap();
+        // No env credentials configured: SigV4 must still resolve.
+        let resolver = test_resolver(vault, Arc::new(|_| None));
+        let catalog = catalog_with(
+            r#"
+[providers.bedrock]
+adapter = "bedrock"
+region = "eu-west-1"
+
+[providers.bedrock.auth]
+scheme = "aws_sigv4"
+credentials = []
+"#,
+        );
+
+        let resolved = resolver
+            .resolve(
+                ProviderId::from("bedrock"),
+                CredentialUsage::ApiRequest,
+                &catalog,
+            )
+            .await
+            .unwrap();
+
+        let ResolvedCredential::Api(api) = resolved;
+        assert_eq!(api.provider, ProviderId::from("bedrock"));
+        assert!(api.auth_header.is_none());
     }
 
     #[tokio::test]
