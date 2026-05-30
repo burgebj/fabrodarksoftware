@@ -24,8 +24,9 @@ pub(crate) struct Sigv4Signer {
 }
 
 impl Sigv4Signer {
-    /// Build a signer from static keys (used in tests and explicit-credential
-    /// construction).
+    /// Build a signer from static keys. Test-only: production paths resolve
+    /// credentials through the AWS chain.
+    #[cfg(test)]
     pub(crate) fn from_static(
         access_key_id: &str,
         secret_access_key: &str,

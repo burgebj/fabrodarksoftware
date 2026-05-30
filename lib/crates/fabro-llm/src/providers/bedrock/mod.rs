@@ -8,6 +8,7 @@
 //! step). Region is provider-level and derives both the base URL and the
 //! signing region.
 
+mod eventstream;
 mod sigv4;
 
 use std::sync::Arc;
@@ -16,12 +17,12 @@ use fabro_model::Catalog;
 use tokio::sync::OnceCell;
 
 use self::sigv4::Sigv4Signer;
-use crate::error::Error;
+use crate::error::{Error, error_from_status_code};
 use crate::provider::{ProviderAdapter, StreamEventStream};
 use crate::providers::anthropic;
 use crate::providers::common::{self, send_and_read_response};
 use crate::providers::http_api::HttpApi;
-use crate::types::{ContentPart, FinishReason, Message, Request, Response, Role};
+use crate::types::{ContentPart, FinishReason, Message, Request, Response, Role, StreamEvent};
 
 /// AWS error responses carry their error type in the `__type` field.
 const ERROR_CODE_FIELD: &str = "__type";
@@ -233,6 +234,20 @@ impl Adapter {
     }
 }
 
+/// State threaded through the streaming `unfold`: the HTTP response byte
+/// stream, the event-stream frame decoder, the shared Anthropic accumulator,
+/// and a queue of decoded-but-not-yet-yielded events.
+struct StreamState {
+    response:            fabro_http::Response,
+    decoder:             eventstream::FrameDecoder,
+    accumulator:         anthropic::StreamAccumulator,
+    pending:             std::collections::VecDeque<StreamEvent>,
+    json_schema_mode:    bool,
+    provider_name:       String,
+    stream_read_timeout: Option<std::time::Duration>,
+    done:                bool,
+}
+
 #[async_trait::async_trait]
 impl ProviderAdapter for Adapter {
     fn name(&self) -> &str {
@@ -253,11 +268,113 @@ impl ProviderAdapter for Adapter {
         self.parse_response(request, &body, &headers)
     }
 
-    async fn stream(&self, _request: &Request) -> Result<StreamEventStream, Error> {
-        Err(Error::Configuration {
-            message: "bedrock streaming is not yet implemented".to_string(),
-            source:  None,
-        })
+    async fn stream(&self, request: &Request) -> Result<StreamEventStream, Error> {
+        self.validate_request(request)?;
+        let req = self.build_request(request, true).await?;
+        let http_resp = req
+            .send()
+            .await
+            .map_err(|e| Error::network(e.to_string(), e))?;
+
+        let status = http_resp.status();
+        if !status.is_success() {
+            let retry_after = common::parse_retry_after(http_resp.headers());
+            let body = http_resp
+                .text()
+                .await
+                .map_err(|e| Error::network(e.to_string(), e))?;
+            let (msg, code, raw) = common::parse_error_body(&body, ERROR_CODE_FIELD);
+            return Err(error_from_status_code(
+                status.as_u16(),
+                msg,
+                self.provider_name.clone(),
+                code,
+                raw,
+                retry_after,
+            ));
+        }
+
+        let rate_limit = common::parse_rate_limit_headers(http_resp.headers());
+        let state = StreamState {
+            response:            http_resp,
+            decoder:             eventstream::FrameDecoder::new(),
+            accumulator:         anthropic::StreamAccumulator::new(
+                self.provider_name.clone(),
+                rate_limit,
+            ),
+            pending:             std::collections::VecDeque::new(),
+            json_schema_mode:    anthropic::uses_json_schema_format(request),
+            provider_name:       self.provider_name.clone(),
+            stream_read_timeout: self.http.stream_read_timeout,
+            done:                false,
+        };
+
+        let stream = futures::stream::unfold(state, |mut state| async move {
+            loop {
+                // Drain already-decoded events first.
+                if let Some(event) = state.pending.pop_front() {
+                    let event = if state.json_schema_mode {
+                        anthropic::convert_stream_event_for_json_schema(event)
+                    } else {
+                        event
+                    };
+                    return Some((Ok(event), state));
+                }
+                if state.done {
+                    return None;
+                }
+
+                // Pull the next raw event-stream chunk.
+                let chunk = match state.stream_read_timeout {
+                    Some(timeout) => match tokio::time::timeout(timeout, state.response.chunk())
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            return Some((
+                                Err(Error::Stream {
+                                    message: "bedrock stream read timed out waiting for next chunk"
+                                        .to_string(),
+                                    source:  None,
+                                }),
+                                state,
+                            ));
+                        }
+                    },
+                    None => state.response.chunk().await,
+                };
+
+                match chunk {
+                    Ok(Some(bytes)) => {
+                        let events = match state.decoder.push(&bytes) {
+                            Ok(events) => events,
+                            Err(err) => return Some((Err(err), state)),
+                        };
+                        for event in events {
+                            let event_type = event
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            match anthropic::process_sse_event_for_provider(
+                                &event_type,
+                                &event,
+                                &mut state.accumulator,
+                                &state.provider_name,
+                            ) {
+                                Ok(produced) => state.pending.extend(produced),
+                                Err(err) => return Some((Err(err), state)),
+                            }
+                        }
+                    }
+                    // Stream finished: drain any remaining pending events, then end.
+                    Ok(None) => state.done = true,
+                    Err(e) => return Some((Err(Error::stream_error(e.to_string(), e)), state)),
+                }
+            }
+        });
+
+        Ok(Box::pin(stream))
     }
 
     fn supports_tool_choice(&self, mode: &str) -> bool {
@@ -356,6 +473,54 @@ mod tests {
         assert_eq!(resp.usage.input_tokens, 3);
         assert_eq!(resp.usage.output_tokens, 5);
         assert_eq!(resp.finish_reason, FinishReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn stream_emits_text_and_finish() {
+        use futures::StreamExt;
+
+        use crate::types::StreamEvent;
+
+        let body_bytes = super::eventstream::tests::build_stream_body(&[
+            r#"{"type":"message_start","message":{"id":"m","model":"anthropic.claude-sonnet-4-6","usage":{"input_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST)
+                .path("/model/anthropic.claude-sonnet-4-6/invoke-with-response-stream");
+            then.status(200)
+                .header("content-type", "application/vnd.amazon.eventstream")
+                .body(body_bytes);
+        });
+
+        let mut adapter = Adapter::new_api_key("tok", "us-east-1").unwrap();
+        adapter.base_url = server.base_url();
+
+        let mut stream = adapter
+            .stream(&make_request("anthropic.claude-sonnet-4-6"))
+            .await
+            .unwrap();
+
+        let mut text = String::new();
+        let mut finished = false;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                StreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                StreamEvent::Finish { response, .. } => {
+                    assert_eq!(response.provider, "bedrock");
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(text, "hi");
+        assert!(finished, "stream must end with a Finish event");
     }
 
     #[tokio::test]
