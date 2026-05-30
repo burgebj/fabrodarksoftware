@@ -1769,6 +1769,29 @@ reasoning = true
 "#;
 
     #[test]
+    fn builtin_catalog_includes_bedrock_provider() {
+        let catalog = Catalog::builtin();
+        let provider = catalog
+            .provider(&ProviderId::from("bedrock"))
+            .expect("builtin catalog must define bedrock");
+        assert_eq!(provider.adapter, crate::adapter::AdapterKind::Bedrock);
+        assert_eq!(provider.agent_profile, AgentProfileKind::Anthropic);
+        assert_eq!(provider.billing_policy, BillingPolicy::Anthropic);
+        // Ships with a default region (operators override it in config).
+        assert_eq!(provider.region.as_deref(), Some("us-east-1"));
+        assert_eq!(
+            provider.auth.as_ref().and_then(|auth| auth.scheme),
+            Some(crate::adapter::AuthScheme::AwsSigv4)
+        );
+        assert!(
+            catalog
+                .models
+                .iter()
+                .any(|model| model.provider == ProviderId::from("bedrock"))
+        );
+    }
+
+    #[test]
     fn provider_parses_region_and_auth_scheme() {
         let catalog = Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).unwrap();
         let provider = catalog.provider(&ProviderId::from("bedrock")).unwrap();
