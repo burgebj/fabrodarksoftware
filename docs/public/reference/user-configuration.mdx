@@ -193,17 +193,66 @@ x-team-secret = { vault = "gateway_team_secret" }
 | Key | Type / values | Default | Description |
 |---|---|---|---|
 | `display_name` | string | provider ID | Human-readable provider name. |
-| `adapter` | string | built-in value | Adapter registry key, such as `"anthropic"`, `"openai"`, `"gemini"`, or `"openai_compatible"`. Required for new providers. |
+| `adapter` | string | built-in value | Adapter registry key, such as `"anthropic"`, `"openai"`, `"gemini"`, `"openai_compatible"`, or `"bedrock"`. Required for new providers. |
 | `agent_profile` | `"anthropic"` \| `"openai"` \| `"gemini"` | derived from `adapter` | Agent profile used for project memory, CLI/ACP command selection, and native session routing. Override only when a provider needs profile behavior different from its adapter. |
 | `billing_policy` | `"openai"` \| `"anthropic"` \| `"gemini"` \| `"none"` | derived from `adapter` | Provider-owned billing algorithm for usage estimates. Override for exceptional providers such as local no-billing runtimes. |
-| `base_url` | string | built-in value or adapter runtime default | Provider API base URL. Required for most custom OpenAI-compatible providers. |
+| `base_url` | string | built-in value or adapter runtime default | Provider API base URL. Required for most custom OpenAI-compatible providers. Ignored by `bedrock`, which derives the URL from `region`. |
+| `region` | string | none | AWS region for the `bedrock` adapter. Required for Bedrock; derives the endpoint and the SigV4 signing region. Ignored by other adapters. |
 | `auth` | table | omitted | API-key auth config. Omit the table entirely for providers that need no API key; any `extra_headers` are still attached. |
-| `auth.credentials` | array<string> | required when `auth` present | Ordered credential refs. Accepted forms are `vault:<NAME>` and `env:<NAME>`. Literal secret strings are rejected. |
+| `auth.credentials` | array<string> | required when `auth` present (except `aws_sigv4`) | Ordered credential refs. Accepted forms are `vault:<NAME>` and `env:<NAME>`. Literal secret strings are rejected. May be empty for `bedrock` with `scheme = "aws_sigv4"`. |
 | `auth.header` | `"bearer"` or `{ custom = "Header-Name" }` | `"bearer"` | Primary API-key header policy. Omit when the provider uses a standard bearer token. |
+| `auth.scheme` | `"aws_sigv4"` \| `"bedrock_api_key"` | `"aws_sigv4"` | `bedrock` only. Selects AWS SigV4 signing via the default credential chain, or a long-lived Bedrock API key sent as a bearer token. |
 | `extra_headers` | table | `{}` | Additional headers attached to provider requests. Values must be typed refs: `{ literal = "..." }`, `{ env = "NAME" }`, or `{ vault = "NAME" }`. |
 | `priority` | integer | `0` | Higher-priority configured providers win default selection; ties use canonical provider ID. |
 | `enabled` | boolean | `true` | Set `false` to disable a provider after lower-precedence layers define it. |
 | `aliases` | array<string> | `[]` | Additional provider names accepted by model routing and fallback config. |
+
+### Amazon Bedrock
+
+The `bedrock` adapter calls Bedrock's `InvokeModel` API with native Anthropic
+payloads (Anthropic-family models). Fabro ships a built-in `bedrock` provider
+with a default `region` of `us-east-1` and a couple of Claude models; override
+the region (and optionally the auth scheme) in your config.
+
+**SigV4 with the AWS credential chain (default, recommended).** Fabro signs each
+request using the standard AWS provider chain — environment variables, EKS IRSA,
+EC2/ECS instance profiles, SSO, and assumed roles — so no static secret is
+stored. This is the right choice when Fabro runs on AWS infrastructure with an
+IAM role granting Bedrock access.
+
+```toml title="settings.toml"
+[llm.providers.bedrock]
+region = "eu-west-1"
+# auth.scheme defaults to "aws_sigv4"; the table can be omitted entirely.
+```
+
+**Long-lived Bedrock API key.** For environments without role-based credentials,
+use a Bedrock API key sent as a bearer token:
+
+```toml title="settings.toml"
+[llm.providers.bedrock]
+region = "us-east-1"
+
+[llm.providers.bedrock.auth]
+scheme = "bedrock_api_key"
+credentials = ["env:AWS_BEARER_TOKEN_BEDROCK", "vault:AWS_BEARER_TOKEN_BEDROCK"]
+```
+
+Notes:
+
+- **Multiple regions**: define one provider per region (for example
+  `[llm.providers.bedrock-us]` and `[llm.providers.bedrock-eu]`). Cross-region
+  inference profiles also work by using an inference-profile model `api_id`
+  (e.g. `eu.anthropic.claude-sonnet-4-6`).
+- **IAM permissions**: the role or key needs `bedrock:InvokeModel` and
+  `bedrock:InvokeModelWithResponseStream` for the target models, plus Bedrock
+  model access enabled in the account/region.
+- **Billing**: usage and cost figures are estimates computed from token counts;
+  the AWS account is the authoritative system of record for spend.
+- **Credentials are never logged**: Fabro does not log request headers, and the
+  signer holds credentials without a `Debug` representation, so the bearer
+  token, SigV4 `Authorization`, and `x-amz-security-token` cannot leak through
+  Fabro's logs.
 
 ## `[llm.models.<id>]`
 
