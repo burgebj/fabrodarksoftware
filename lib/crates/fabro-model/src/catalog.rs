@@ -52,6 +52,10 @@ pub struct ProviderCatalogSettings {
     pub api_key_url:    Option<String>,
     #[serde(default)]
     pub base_url:       Option<String>,
+    /// AWS region for region-scoped providers (Bedrock). Derives the base URL
+    /// and the SigV4 signing region. Ignored by other adapters.
+    #[serde(default)]
+    pub region:         Option<String>,
     #[serde(default)]
     pub extra_headers:  Option<HashMap<String, HeaderValueRef>>,
     #[serde(default)]
@@ -217,9 +221,17 @@ pub enum CredentialRefParseError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderAuthConfig {
+    /// Credential references resolved to the auth header. May be empty for
+    /// schemes that do not use a static credential (e.g. Bedrock `aws_sigv4`,
+    /// which signs with the AWS default credential chain).
+    #[serde(default)]
     pub credentials: Vec<CredentialRef>,
     #[serde(default)]
     pub header:      ApiKeyHeaderPolicy,
+    /// Authentication scheme for adapters that support more than one (Bedrock).
+    /// `None` means the adapter's default.
+    #[serde(default)]
+    pub scheme:      Option<crate::adapter::AuthScheme>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -477,6 +489,8 @@ pub struct CatalogProvider {
     pub billing_policy: BillingPolicy,
     pub api_key_url:    Option<String>,
     pub base_url:       Option<String>,
+    /// AWS region for region-scoped providers (Bedrock). `None` for others.
+    pub region:         Option<String>,
     pub extra_headers:  HashMap<String, HeaderValueRef>,
     pub priority:       i32,
     pub aliases:        Vec<String>,
@@ -556,6 +570,8 @@ pub enum CatalogBuildError {
     },
     #[error("provider '{provider}' API-key auth must declare at least one credential")]
     EmptyApiKeyCredentials { provider: ProviderId },
+    #[error("bedrock provider '{provider}' requires a region")]
+    BedrockMissingRegion { provider: ProviderId },
     #[error("provider identifier '{identifier}' is declared by both '{first}' and '{second}'")]
     DuplicateProviderIdentifier {
         identifier: String,
@@ -1115,6 +1131,7 @@ fn merge_provider_settings(
         billing_policy: higher.billing_policy.or(fallback.billing_policy),
         api_key_url:    higher.api_key_url.or(fallback.api_key_url),
         base_url:       higher.base_url.or(fallback.base_url),
+        region:         higher.region.or(fallback.region),
         extra_headers:  higher.extra_headers.or(fallback.extra_headers),
         priority:       higher.priority.or(fallback.priority),
         enabled:        higher.enabled.or(fallback.enabled),
@@ -1256,6 +1273,14 @@ fn build_providers(
         let auth = settings.auth.clone();
         validate_provider_auth(&provider_id, auth.as_ref())?;
 
+        // Bedrock is region-scoped: the region derives the base URL and the
+        // SigV4 signing region, so it must be configured.
+        if adapter == AdapterKind::Bedrock && settings.region.is_none() {
+            return Err(CatalogBuildError::BedrockMissingRegion {
+                provider: provider_id,
+            });
+        }
+
         providers.push(CatalogProvider {
             id: provider_id,
             display_name: settings.display_name.clone().unwrap_or_else(|| id.clone()),
@@ -1265,6 +1290,7 @@ fn build_providers(
             billing_policy: settings.billing_policy.unwrap_or(defaults.billing_policy),
             api_key_url: settings.api_key_url.clone(),
             base_url: settings.base_url.clone(),
+            region: settings.region.clone(),
             extra_headers: settings.extra_headers.clone().unwrap_or_default(),
             priority: settings.priority.unwrap_or_default(),
             aliases: settings.aliases.clone().unwrap_or_default(),
@@ -1307,7 +1333,12 @@ fn validate_provider_auth(
     auth: Option<&ProviderAuthConfig>,
 ) -> Result<(), CatalogBuildError> {
     match auth {
-        Some(auth) if auth.credentials.is_empty() => {
+        // Schemes that sign with the AWS credential chain legitimately carry no
+        // static credential, so empty credentials are allowed for `aws_sigv4`.
+        Some(auth)
+            if auth.credentials.is_empty()
+                && auth.scheme != Some(crate::adapter::AuthScheme::AwsSigv4) =>
+        {
             Err(CatalogBuildError::EmptyApiKeyCredentials {
                 provider: provider.clone(),
             })
@@ -1709,6 +1740,67 @@ mod tests {
 
     fn minimal_settings(source: &str) -> LlmCatalogSettings {
         toml::from_str(source).expect("fixture should parse as an LLM settings layer")
+    }
+
+    const BEDROCK_SIGV4_LAYER: &str = r#"
+[providers.bedrock]
+adapter = "bedrock"
+region = "eu-west-1"
+
+[providers.bedrock.auth]
+scheme = "aws_sigv4"
+credentials = []
+
+[models."bedrock-sonnet"]
+provider = "bedrock"
+api_id = "anthropic.claude-sonnet-4-6"
+display_name = "Bedrock Sonnet"
+family = "claude-4"
+default = true
+
+[models."bedrock-sonnet".limits]
+context_window = 200000
+max_output = 64000
+
+[models."bedrock-sonnet".features]
+tools = true
+vision = true
+reasoning = true
+"#;
+
+    #[test]
+    fn provider_parses_region_and_auth_scheme() {
+        let catalog = Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).unwrap();
+        let provider = catalog.provider(&ProviderId::from("bedrock")).unwrap();
+        assert_eq!(provider.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(
+            provider.auth.as_ref().unwrap().scheme,
+            Some(crate::adapter::AuthScheme::AwsSigv4)
+        );
+        // Bedrock inherits the Anthropic agent profile and billing by default.
+        assert_eq!(provider.agent_profile, AgentProfileKind::Anthropic);
+        assert_eq!(provider.billing_policy, BillingPolicy::Anthropic);
+    }
+
+    #[test]
+    fn sigv4_provider_allows_empty_credentials() {
+        assert!(Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).is_ok());
+    }
+
+    #[test]
+    fn bedrock_provider_requires_region() {
+        let layer = minimal_settings(
+            r#"
+[providers.bedrock]
+adapter = "bedrock"
+
+[providers.bedrock.auth]
+scheme = "aws_sigv4"
+credentials = []
+"#,
+        );
+        let err = Catalog::from_settings(&layer).unwrap_err();
+        assert!(err.to_string().contains("region"), "got: {err}");
     }
 
     // ---- Catalog struct tests ----
@@ -3238,6 +3330,7 @@ billing_policy = "none"
                     CredentialRef::Vault("BEARER_API_KEY".to_string()),
                 ],
                 header:      ApiKeyHeaderPolicy::Bearer,
+                scheme:      None,
             })
         );
 
@@ -3250,6 +3343,7 @@ billing_policy = "none"
                 header:      ApiKeyHeaderPolicy::Custom {
                     name: "x-api-key".to_string(),
                 },
+                scheme:      None,
             })
         );
 
