@@ -210,9 +210,9 @@ x-team-secret = { vault = "gateway_team_secret" }
 ### Amazon Bedrock
 
 The `bedrock` adapter calls Bedrock's `InvokeModel` API with native Anthropic
-payloads (Anthropic-family models). Fabro ships a built-in `bedrock` provider
-with a default `region` of `us-east-1` and a couple of Claude models; override
-the region (and optionally the auth scheme) in your config.
+payloads (Anthropic-family models). Bedrock is not configured by default because
+it needs a region, IAM/model-access setup, and model ids specific to your
+account; define the provider and its models in your config.
 
 **SigV4 with the AWS credential chain (default, recommended).** Fabro signs each
 request using the standard AWS provider chain — environment variables, EKS IRSA,
@@ -222,8 +222,24 @@ IAM role granting Bedrock access.
 
 ```toml title="settings.toml"
 [llm.providers.bedrock]
+adapter = "bedrock"
 region = "eu-west-1"
-# auth.scheme defaults to "aws_sigv4"; the table can be omitted entirely.
+# auth.scheme defaults to "aws_sigv4"; the auth table can be omitted entirely.
+
+[llm.models."bedrock-claude-sonnet"]
+provider = "bedrock"
+api_id = "eu.anthropic.claude-sonnet-4-6"   # Bedrock model id / inference profile
+display_name = "Bedrock Claude Sonnet"
+family = "claude-4"
+
+[llm.models."bedrock-claude-sonnet".limits]
+context_window = 200000
+max_output = 64000
+
+[llm.models."bedrock-claude-sonnet".features]
+tools = true
+vision = true
+reasoning = true
 ```
 
 **Long-lived Bedrock API key.** For environments without role-based credentials,
@@ -231,6 +247,7 @@ use a Bedrock API key sent as a bearer token:
 
 ```toml title="settings.toml"
 [llm.providers.bedrock]
+adapter = "bedrock"
 region = "us-east-1"
 
 [llm.providers.bedrock.auth]
