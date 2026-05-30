@@ -69,6 +69,10 @@ pub struct ProviderSettings {
     pub api_key_url:    Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url:       Option<String>,
+    /// AWS region for region-scoped providers (Bedrock). Derives the base URL
+    /// and the SigV4 signing region; ignored by other adapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region:         Option<String>,
     /// Extra HTTP headers attached to every outgoing provider request after
     /// credential resolution. Header values are typed so secret-bearing values
     /// stay as references until a later resolution phase.
@@ -748,6 +752,7 @@ mystery = 1
             auth: Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
+                scheme:      None,
             }),
             ..ProviderSettings::default()
         };
@@ -760,6 +765,7 @@ mystery = 1
                 header:      ApiKeyHeaderPolicy::Custom {
                     name: "x-api-key".to_string(),
                 },
+                scheme:      None,
             }),
             ..ProviderSettings::default()
         };
@@ -769,6 +775,7 @@ mystery = 1
             Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
+                scheme:      None,
             })
         );
     }
@@ -780,6 +787,7 @@ mystery = 1
             auth: Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
+                scheme:      None,
             }),
             ..ProviderSettings::default()
         };
@@ -789,6 +797,7 @@ mystery = 1
             Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
+                scheme:      None,
             })
         );
     }

@@ -335,6 +335,7 @@ fn provider_settings_to_catalog(
         billing_policy: settings.billing_policy,
         api_key_url:    settings.api_key_url,
         base_url:       settings.base_url,
+        region:         settings.region,
         extra_headers:  settings.extra_headers,
         priority:       settings.priority,
         enabled:        settings.enabled,

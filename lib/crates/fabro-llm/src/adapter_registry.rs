@@ -39,6 +39,10 @@ pub struct AdapterConfig {
     /// OpenAI-only: project ID.
     pub project_id:    Option<String>,
     pub catalog:       Option<Arc<Catalog>>,
+    /// AWS region for region-scoped providers (Bedrock). Ignored by others.
+    pub region:        Option<String>,
+    /// Selected auth scheme for adapters that support more than one (Bedrock).
+    pub auth_scheme:   Option<fabro_model::AuthScheme>,
 }
 
 impl AdapterConfig {
@@ -53,6 +57,8 @@ impl AdapterConfig {
             org_id:        None,
             project_id:    None,
             catalog:       None,
+            region:        None,
+            auth_scheme:   None,
         }
     }
 }
@@ -193,7 +199,18 @@ pub fn factory_for(adapter_kind: AdapterKind) -> AdapterFactory {
         AdapterKind::OpenAi => build_openai,
         AdapterKind::Gemini => build_gemini,
         AdapterKind::OpenAiCompatible => build_openai_compatible,
+        AdapterKind::Bedrock => build_bedrock,
     }
+}
+
+// Replaced with the real Bedrock factory in a later step; this stub keeps the
+// registry exhaustive while the adapter is being built incrementally.
+fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Error> {
+    let _ = config;
+    Err(Error::Configuration {
+        message: "bedrock adapter not yet wired".to_string(),
+        source:  None,
+    })
 }
 
 #[cfg(test)]
@@ -240,6 +257,8 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
+            region:        None,
+            auth_scheme:   None,
         };
 
         let adapter = build_openai_compatible_adapter(config).unwrap();
@@ -262,6 +281,8 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
+            region:        None,
+            auth_scheme:   None,
         };
         let adapter = factory_for(AdapterKind::OpenAiCompatible)(config).unwrap();
         assert_eq!(adapter.name(), "kimi");
@@ -287,6 +308,8 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
+            region:        None,
+            auth_scheme:   None,
         };
 
         let adapter = build_openai_compatible_adapter(config).unwrap();
@@ -319,6 +342,8 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
+            region:        None,
+            auth_scheme:   None,
         };
 
         let adapter = build_anthropic_adapter(config);

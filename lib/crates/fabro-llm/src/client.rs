@@ -155,6 +155,8 @@ impl Client {
                     org_id:        credential.org_id,
                     project_id:    credential.project_id,
                     catalog:       Some(Arc::clone(&catalog)),
+                    region:        provider.region.clone(),
+                    auth_scheme:   provider.auth.as_ref().and_then(|auth| auth.scheme),
                 })
             } else {
                 Err(Error::Configuration {
