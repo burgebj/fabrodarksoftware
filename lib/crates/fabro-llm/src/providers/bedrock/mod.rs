@@ -9,26 +9,26 @@
 //! `base_url` (the Bedrock runtime endpoint), so no AWS-specific config field
 //! is needed.
 
+mod codec;
 mod eventstream;
 mod sigv4;
 
 use std::sync::Arc;
 
+use fabro_auth::ApiKeyHeader;
 use fabro_model::Catalog;
 use futures::stream;
 use tokio::sync::OnceCell;
 use tokio::time;
 
-use fabro_auth::ApiKeyHeader;
-
+use self::codec::BedrockStreamDecoder;
 use self::sigv4::Sigv4Signer;
 use crate::adapter_registry::AdapterConfig;
 use crate::error::{Error, error_from_status_code};
 use crate::provider::{ProviderAdapter, StreamEventStream};
-use crate::providers::anthropic;
 use crate::providers::common::{self, send_and_read_response};
 use crate::providers::http_api::HttpApi;
-use crate::types::{ContentPart, FinishReason, Message, Request, Response, Role, StreamEvent};
+use crate::types::{Request, Response, StreamEvent};
 
 /// AWS error responses carry their error type in the `__type` field.
 const ERROR_CODE_FIELD: &str = "__type";
@@ -198,26 +198,15 @@ impl Adapter {
         format!("{}/model/{model_id}/{action}", self.base_url)
     }
 
-    /// Build the authenticated HTTP request for a unified request.
-    async fn build_request(
+    /// Serialize a codec-built body and attach transport + authentication.
+    async fn build_http_request(
         &self,
-        request: &Request,
+        model_id: &str,
+        body: &serde_json::Value,
         stream: bool,
     ) -> Result<fabro_http::RequestBuilder, Error> {
-        let model_id = common::api_model_id(self.catalog.as_deref(), &request.model);
-        let mut body =
-            anthropic::build_anthropic_body(self.catalog.as_deref(), request, stream).await;
-        // Bedrock takes the model id in the URL path and requires the API
-        // version in the body rather than the `anthropic-version` header.
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("model");
-            obj.insert(
-                "anthropic_version".to_string(),
-                serde_json::Value::String("bedrock-2023-05-31".to_string()),
-            );
-        }
-        let url = self.invoke_url(&model_id, stream);
-        let body_bytes = serde_json::to_vec(&body).map_err(|e| Error::Configuration {
+        let url = self.invoke_url(model_id, stream);
+        let body_bytes = serde_json::to_vec(body).map_err(|e| Error::Configuration {
             message: format!("failed to serialize bedrock request body: {e}"),
             source:  None,
         })?;
@@ -234,64 +223,16 @@ impl Adapter {
             }
         }
     }
-
-    /// Parse a blocking `InvokeModel` response body into a unified `Response`.
-    fn parse_response(
-        &self,
-        request: &Request,
-        body: &str,
-        headers: &fabro_http::HeaderMap,
-    ) -> Result<Response, Error> {
-        let api_resp: anthropic::ApiResponse = serde_json::from_str(body)
-            .map_err(|e| Error::network(format!("failed to parse bedrock response: {e}"), e))?;
-
-        let content_parts: Vec<ContentPart> = api_resp
-            .content
-            .iter()
-            .filter_map(anthropic::parse_content_block)
-            .collect();
-        let content_parts = if anthropic::uses_json_schema_format(request) {
-            anthropic::convert_synthetic_tool_to_text(content_parts)
-        } else {
-            content_parts
-        };
-        let finish_reason = if anthropic::uses_json_schema_format(request) {
-            // The model was forced to call the synthetic tool, but from the
-            // caller's perspective the request completed normally.
-            FinishReason::Stop
-        } else {
-            anthropic::map_finish_reason(api_resp.stop_reason.as_deref())
-        };
-
-        Ok(Response {
-            id: api_resp.id,
-            model: api_resp.model,
-            provider: self.provider_name.clone(),
-            message: Message {
-                role:         Role::Assistant,
-                content:      content_parts,
-                name:         None,
-                tool_call_id: None,
-            },
-            finish_reason,
-            usage: anthropic::token_counts_from_api_usage(&api_resp.usage),
-            raw: serde_json::from_str(body).ok(),
-            warnings: vec![],
-            rate_limit: common::parse_rate_limit_headers(headers),
-        })
-    }
 }
 
 /// State threaded through the streaming `unfold`: the HTTP response byte
-/// stream, the event-stream frame decoder, the shared Anthropic accumulator,
-/// and a queue of decoded-but-not-yet-yielded events.
+/// stream, the AWS event-stream frame decoder, the family codec's stream
+/// decoder, and a queue of decoded-but-not-yet-yielded events.
 struct StreamState {
     response:            fabro_http::Response,
-    decoder:             eventstream::FrameDecoder,
-    accumulator:         anthropic::StreamAccumulator,
+    frames:              eventstream::FrameDecoder,
+    events:              Box<dyn BedrockStreamDecoder>,
     pending:             std::collections::VecDeque<StreamEvent>,
-    json_schema_mode:    bool,
-    provider_name:       String,
     stream_read_timeout: Option<std::time::Duration>,
     done:                bool,
 }
@@ -304,7 +245,12 @@ impl ProviderAdapter for Adapter {
 
     async fn complete(&self, request: &Request) -> Result<Response, Error> {
         self.validate_request(request)?;
-        let mut req = self.build_request(request, false).await?;
+        let model_id = common::api_model_id(self.catalog.as_deref(), &request.model);
+        let codec = codec::codec_for(&model_id)?;
+        let body = codec
+            .request_body(request, self.catalog.as_deref(), false)
+            .await;
+        let mut req = self.build_http_request(&model_id, &body, false).await?;
         if let Some(timeout) = self.http.request_timeout {
             req = req.timeout(timeout);
         }
@@ -313,12 +259,17 @@ impl ProviderAdapter for Adapter {
         // the `__type` field supplies the provider-specific error code.
         let (body, headers) =
             send_and_read_response(req, &self.provider_name, ERROR_CODE_FIELD).await?;
-        self.parse_response(request, &body, &headers)
+        codec.parse_response(request, &self.provider_name, &body, &headers)
     }
 
     async fn stream(&self, request: &Request) -> Result<StreamEventStream, Error> {
         self.validate_request(request)?;
-        let req = self.build_request(request, true).await?;
+        let model_id = common::api_model_id(self.catalog.as_deref(), &request.model);
+        let codec = codec::codec_for(&model_id)?;
+        let body = codec
+            .request_body(request, self.catalog.as_deref(), true)
+            .await;
+        let req = self.build_http_request(&model_id, &body, true).await?;
         let http_resp = req
             .send()
             .await
@@ -345,14 +296,9 @@ impl ProviderAdapter for Adapter {
         let rate_limit = common::parse_rate_limit_headers(http_resp.headers());
         let state = StreamState {
             response:            http_resp,
-            decoder:             eventstream::FrameDecoder::new(),
-            accumulator:         anthropic::StreamAccumulator::new(
-                self.provider_name.clone(),
-                rate_limit,
-            ),
+            frames:              eventstream::FrameDecoder::new(),
+            events:              codec.stream_decoder(request, &self.provider_name, rate_limit),
             pending:             std::collections::VecDeque::new(),
-            json_schema_mode:    anthropic::uses_json_schema_format(request),
-            provider_name:       self.provider_name.clone(),
             stream_read_timeout: self.http.stream_read_timeout,
             done:                false,
         };
@@ -361,11 +307,6 @@ impl ProviderAdapter for Adapter {
             loop {
                 // Drain already-decoded events first.
                 if let Some(event) = state.pending.pop_front() {
-                    let event = if state.json_schema_mode {
-                        anthropic::convert_stream_event_for_json_schema(event)
-                    } else {
-                        event
-                    };
                     return Some((Ok(event), state));
                 }
                 if state.done {
@@ -392,22 +333,12 @@ impl ProviderAdapter for Adapter {
 
                 match chunk {
                     Ok(Some(bytes)) => {
-                        let events = match state.decoder.push(&bytes) {
+                        let inner_events = match state.frames.push(&bytes) {
                             Ok(events) => events,
                             Err(err) => return Some((Err(err), state)),
                         };
-                        for event in events {
-                            let event_type = event
-                                .get("type")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            match anthropic::process_sse_event_for_provider(
-                                &event_type,
-                                &event,
-                                &mut state.accumulator,
-                                &state.provider_name,
-                            ) {
+                        for event in inner_events {
+                            match state.events.on_event(&event) {
                                 Ok(produced) => state.pending.extend(produced),
                                 Err(err) => return Some((Err(err), state)),
                             }
@@ -434,7 +365,7 @@ mod tests {
 
     use super::*;
     use crate::error::ProviderErrorKind;
-    use crate::types::ContentPart;
+    use crate::types::{ContentPart, FinishReason, Message};
 
     fn make_request(model: &str) -> Request {
         Request {
