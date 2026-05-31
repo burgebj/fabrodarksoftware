@@ -194,42 +194,9 @@ pub fn factory_for(adapter_kind: AdapterKind) -> AdapterFactory {
         AdapterKind::OpenAi => build_openai,
         AdapterKind::Gemini => build_gemini,
         AdapterKind::OpenAiCompatible => build_openai_compatible,
-        AdapterKind::Bedrock => build_bedrock,
+        // Bedrock-specific construction lives in the bedrock module.
+        AdapterKind::Bedrock => providers::bedrock::build,
     }
-}
-
-fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Error> {
-    let base_url = config.base_url.clone().ok_or_else(|| Error::Configuration {
-        message: format!(
-            "bedrock provider '{}' requires a base_url (the Bedrock runtime endpoint)",
-            config.provider_id
-        ),
-        source:  None,
-    })?;
-    // The auth mode is implied by the resolved credential: an `aws_sigv4`
-    // credential signs with the AWS chain; a static token is sent as a bearer
-    // API key.
-    let adapter = match config.auth_header {
-        Some(ApiKeyHeader::AwsSigv4) => providers::BedrockAdapter::new_sigv4(base_url)?,
-        Some(ApiKeyHeader::Bearer(token) | ApiKeyHeader::Custom { value: token, .. }) => {
-            providers::BedrockAdapter::new_api_key(token, base_url)?
-        }
-        None => {
-            return Err(Error::Configuration {
-                message: format!(
-                    "bedrock provider '{}' has no resolved credential (configure `aws_sigv4` or \
-                     an API key)",
-                    config.provider_id
-                ),
-                source:  None,
-            });
-        }
-    };
-    let mut adapter = adapter.with_name(config.provider_id);
-    if let Some(catalog) = config.catalog {
-        adapter = adapter.with_catalog(catalog);
-    }
-    Ok(Arc::new(adapter))
 }
 
 #[cfg(test)]
