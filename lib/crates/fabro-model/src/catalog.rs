@@ -10,7 +10,7 @@ use toml::de::Error as TomlDeError;
 use tracing::warn;
 
 use crate::Speed;
-use crate::adapter::{AdapterKind, AgentProfileKind, AuthScheme};
+use crate::adapter::{AdapterKind, AgentProfileKind};
 use crate::ids::ProviderId;
 use crate::provider::Provider;
 use crate::reasoning::ReasoningEffort;
@@ -154,11 +154,20 @@ pub struct CostRates {
     pub cache_input_cost_per_mtok: Option<f64>,
 }
 
+/// Where a provider's credential comes from.
+///
+/// `Vault`/`Env` reference a stored secret resolved to an auth header.
+/// `AwsSigv4` is an opaque source: the credential comes from the AWS default
+/// credential chain and the request is SigV4-signed rather than carrying a
+/// static secret. Folding this into the credential list (instead of a separate
+/// `scheme` field) keeps the "where do credentials come from" decision in one
+/// place and makes invalid combinations unrepresentable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum CredentialRef {
     Vault(String),
     Env(String),
+    AwsSigv4,
 }
 
 impl std::fmt::Display for CredentialRef {
@@ -166,6 +175,7 @@ impl std::fmt::Display for CredentialRef {
         match self {
             Self::Vault(name) => write!(f, "vault:{name}"),
             Self::Env(name) => write!(f, "env:{name}"),
+            Self::AwsSigv4 => write!(f, "aws_sigv4"),
         }
     }
 }
@@ -192,6 +202,9 @@ impl FromStr for CredentialRef {
             }
             return Ok(Self::Env(name.to_string()));
         }
+        if value == "aws_sigv4" {
+            return Ok(Self::AwsSigv4);
+        }
         Err(CredentialRefParseError::Invalid)
     }
 }
@@ -206,7 +219,7 @@ impl TryFrom<String> for CredentialRef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialRefParseError {
-    #[error("credential reference must be `vault:<name>` or `env:<NAME>`")]
+    #[error("credential reference must be `vault:<name>`, `env:<NAME>`, or `aws_sigv4`")]
     Invalid,
     #[error("credential reference is missing a name after `vault:`")]
     EmptyVault,
@@ -217,17 +230,12 @@ pub enum CredentialRefParseError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderAuthConfig {
-    /// Credential references resolved to the auth header. May be empty for
-    /// schemes that do not use a static credential (e.g. Bedrock `aws_sigv4`,
-    /// which signs with the AWS default credential chain).
-    #[serde(default)]
+    /// Ordered credential sources; the first that resolves wins. Static secrets
+    /// use `env:<NAME>` / `vault:<NAME>`; AWS SigV4 (Bedrock) uses `aws_sigv4`,
+    /// which resolves opaquely from the AWS credential chain.
     pub credentials: Vec<CredentialRef>,
     #[serde(default)]
     pub header:      ApiKeyHeaderPolicy,
-    /// Authentication scheme for adapters that support more than one (Bedrock).
-    /// `None` means the adapter's default.
-    #[serde(default)]
-    pub scheme:      Option<AuthScheme>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -499,7 +507,7 @@ impl CatalogProvider {
             .iter()
             .find_map(|credential_ref| match credential_ref {
                 CredentialRef::Vault(name) => Some(name.as_str()),
-                CredentialRef::Env(_) => None,
+                CredentialRef::Env(_) | CredentialRef::AwsSigv4 => None,
             })
     }
 }
@@ -1311,12 +1319,7 @@ fn validate_provider_auth(
     auth: Option<&ProviderAuthConfig>,
 ) -> Result<(), CatalogBuildError> {
     match auth {
-        // Schemes that sign with the AWS credential chain legitimately carry no
-        // static credential, so empty credentials are allowed for `aws_sigv4`.
-        Some(auth)
-            if auth.credentials.is_empty()
-                && auth.scheme != Some(AuthScheme::AwsSigv4) =>
-        {
+        Some(auth) if auth.credentials.is_empty() => {
             Err(CatalogBuildError::EmptyApiKeyCredentials {
                 provider: provider.clone(),
             })
@@ -1712,7 +1715,7 @@ mod tests {
     use strum::VariantArray;
 
     use super::*;
-    use crate::adapter::{AdapterKind, AuthScheme};
+    use crate::adapter::AdapterKind;
     use crate::reasoning::ReasoningEffort;
     use crate::{AgentProfileKind, ProviderId, Speed};
 
@@ -1726,8 +1729,7 @@ adapter = "bedrock"
 base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com"
 
 [providers.bedrock.auth]
-scheme = "aws_sigv4"
-credentials = []
+credentials = ["aws_sigv4"]
 
 [models."bedrock-sonnet"]
 provider = "bedrock"
@@ -1747,7 +1749,7 @@ reasoning = true
 "#;
 
     #[test]
-    fn provider_parses_bedrock_base_url_and_auth_scheme() {
+    fn provider_parses_bedrock_base_url_and_sigv4_credential() {
         let catalog = Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).unwrap();
         let provider = catalog.provider(&ProviderId::from("bedrock")).unwrap();
         assert_eq!(
@@ -1755,8 +1757,8 @@ reasoning = true
             Some("https://bedrock-runtime.eu-west-1.amazonaws.com")
         );
         assert_eq!(
-            provider.auth.as_ref().unwrap().scheme,
-            Some(AuthScheme::AwsSigv4)
+            provider.auth.as_ref().unwrap().credentials,
+            vec![CredentialRef::AwsSigv4]
         );
         // Bedrock inherits the Anthropic agent profile and billing by default.
         assert_eq!(provider.agent_profile, AgentProfileKind::Anthropic);
@@ -1764,8 +1766,9 @@ reasoning = true
     }
 
     #[test]
-    fn sigv4_provider_allows_empty_credentials() {
-        assert!(Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).is_ok());
+    fn aws_sigv4_credential_round_trips() {
+        assert_eq!("aws_sigv4".parse::<CredentialRef>().unwrap(), CredentialRef::AwsSigv4);
+        assert_eq!(CredentialRef::AwsSigv4.to_string(), "aws_sigv4");
     }
 
     // ---- Catalog struct tests ----
@@ -3295,7 +3298,6 @@ billing_policy = "none"
                     CredentialRef::Vault("BEARER_API_KEY".to_string()),
                 ],
                 header:      ApiKeyHeaderPolicy::Bearer,
-                scheme:      None,
             })
         );
 
@@ -3308,7 +3310,6 @@ billing_policy = "none"
                 header:      ApiKeyHeaderPolicy::Custom {
                     name: "x-api-key".to_string(),
                 },
-                scheme:      None,
             })
         );
 

@@ -73,21 +73,6 @@ pub enum AgentProfileKind {
     Gemini,
 }
 
-/// Authentication scheme for adapters that support more than one. Today only
-/// the Bedrock adapter uses it: `aws_sigv4` (sign requests with the AWS default
-/// credential chain) or `bedrock_api_key` (send a long-lived Bedrock key as a
-/// bearer token).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Display, EnumString,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum AuthScheme {
-    #[default]
-    AwsSigv4,
-    BedrockApiKey,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,23 +96,6 @@ mod tests {
             AdapterKind::Bedrock
         );
         assert!(AdapterKind::VARIANTS.contains(&AdapterKind::Bedrock));
-    }
-
-    #[test]
-    fn auth_scheme_parses_snake_case() {
-        assert_eq!(
-            "aws_sigv4".parse::<AuthScheme>().unwrap(),
-            AuthScheme::AwsSigv4
-        );
-        assert_eq!(
-            "bedrock_api_key".parse::<AuthScheme>().unwrap(),
-            AuthScheme::BedrockApiKey
-        );
-        assert_eq!(AuthScheme::default(), AuthScheme::AwsSigv4);
-        assert_eq!(
-            serde_json::to_string(&AuthScheme::AwsSigv4).unwrap(),
-            "\"aws_sigv4\""
-        );
     }
 
     #[test]

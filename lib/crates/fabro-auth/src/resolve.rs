@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fabro_model::catalog::CatalogProvider;
-use fabro_model::{
-    ApiKeyHeaderPolicy, AuthScheme, Catalog, CredentialRef, HeaderValueRef, ProviderId,
-};
+use fabro_model::{ApiKeyHeaderPolicy, Catalog, CredentialRef, HeaderValueRef, ProviderId};
 use fabro_static::EnvVars;
 use fabro_vault::{SecretType, Vault};
 use tokio::sync::RwLock as AsyncRwLock;
@@ -30,6 +28,9 @@ pub(crate) enum ResolvedSecret {
         credential: Box<OAuthCredential>,
         vault_name: String,
     },
+    /// Opaque AWS SigV4 source: no static secret; the adapter signs requests
+    /// using the AWS default credential chain.
+    AwsSigv4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,25 +212,6 @@ impl CredentialResolver {
                 .api_credential_from_provider_auth(&vault, catalog_provider, catalog)
                 .map(ResolvedCredential::Api);
         }
-        // Bedrock SigV4 providers authenticate with the AWS credential chain at
-        // request time rather than a static secret, so they resolve to a
-        // credential with no auth header; the adapter signs each request.
-        if catalog_provider.auth.as_ref().and_then(|auth| auth.scheme)
-            == Some(AuthScheme::AwsSigv4)
-        {
-            let vault = self.vault.read().await;
-            let extra_headers =
-                self.resolved_extra_headers_for_catalog(&vault, &provider_id, catalog)?;
-            return Ok(ResolvedCredential::Api(ApiCredential {
-                provider: provider_id.clone(),
-                auth_header: None,
-                extra_headers,
-                base_url: Self::provider_base_url_for_catalog(&provider_id, catalog),
-                codex_mode: false,
-                org_id: None,
-                project_id: None,
-            }));
-        }
         let initial_secret = {
             let vault = self.vault.read().await;
             self.find_credential(&vault, catalog_provider)?
@@ -324,11 +306,6 @@ impl CredentialResolver {
                 .resolved_extra_headers_for_catalog(vault, &provider.id, catalog)
                 .is_ok();
         };
-        // SigV4 providers rely on the AWS credential chain, not a static secret,
-        // so treat them as configured whenever the provider is declared.
-        if auth.scheme == Some(AuthScheme::AwsSigv4) {
-            return true;
-        }
         auth.credentials.iter().any(|credential_ref| {
             self.credential_from_ref(vault, &provider.id, credential_ref)
                 .is_ok_and(|credential| credential.is_some())
@@ -359,6 +336,9 @@ impl CredentialResolver {
                 Err(err) => Err(vault_lookup_error(provider, name, err)),
             },
             CredentialRef::Env(name) => Ok((self.env_lookup)(name).map(ResolvedSecret::ApiKey)),
+            // AWS SigV4 is an opaque source: it always "resolves" (the adapter
+            // signs at request time from the AWS chain), no vault/env lookup.
+            CredentialRef::AwsSigv4 => Ok(Some(ResolvedSecret::AwsSigv4)),
         }
     }
 
@@ -405,6 +385,17 @@ impl CredentialResolver {
     ) -> Result<ApiCredential, ResolveError> {
         let base_url = Self::provider_base_url_for_catalog(provider_id, catalog);
         match secret {
+            // Opaque AWS SigV4 source: carry the marker so the adapter signs
+            // with the AWS chain; no static secret resolved here.
+            ResolvedSecret::AwsSigv4 => Ok(ApiCredential {
+                provider:      provider_id.clone(),
+                auth_header:   Some(ApiKeyHeader::AwsSigv4),
+                extra_headers: self.resolved_extra_headers_for_catalog(vault, provider_id, catalog)?,
+                base_url,
+                codex_mode:    false,
+                org_id:        None,
+                project_id:    None,
+            }),
             ResolvedSecret::ApiKey(key) => {
                 let provider = catalog
                     .provider(provider_id)
@@ -606,7 +597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sigv4_provider_resolves_to_credential_without_header() {
+    async fn sigv4_provider_resolves_to_aws_sigv4_credential() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::load(dir.path().join("secrets.json")).unwrap();
         // No env credentials configured: SigV4 must still resolve.
@@ -618,8 +609,7 @@ adapter = "bedrock"
 base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com"
 
 [providers.bedrock.auth]
-scheme = "aws_sigv4"
-credentials = []
+credentials = ["aws_sigv4"]
 "#,
         );
 
@@ -634,7 +624,7 @@ credentials = []
 
         let ResolvedCredential::Api(api) = resolved;
         assert_eq!(api.provider, ProviderId::from("bedrock"));
-        assert!(api.auth_header.is_none());
+        assert_eq!(api.auth_header, Some(ApiKeyHeader::AwsSigv4));
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ pub mod provider;
 pub mod reasoning;
 pub mod types;
 
-pub use adapter::{AdapterKind, AgentProfileKind, AuthScheme};
+pub use adapter::{AdapterKind, AgentProfileKind};
 pub use billing::{
     AnthropicBillingFacts, AnthropicModelPricing, BilledModelUsage, BilledTokenCounts,
     GeminiBillingFacts, GeminiModelPricing, GeminiStoragePricing, GeminiStorageSegment,

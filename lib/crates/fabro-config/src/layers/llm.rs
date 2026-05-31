@@ -748,7 +748,6 @@ mystery = 1
             auth: Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
-                scheme:      None,
             }),
             ..ProviderSettings::default()
         };
@@ -761,7 +760,6 @@ mystery = 1
                 header:      ApiKeyHeaderPolicy::Custom {
                     name: "x-api-key".to_string(),
                 },
-                scheme:      None,
             }),
             ..ProviderSettings::default()
         };
@@ -771,7 +769,6 @@ mystery = 1
             Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
-                scheme:      None,
             })
         );
     }
@@ -783,7 +780,6 @@ mystery = 1
             auth: Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
-                scheme:      None,
             }),
             ..ProviderSettings::default()
         };
@@ -793,7 +789,6 @@ mystery = 1
             Some(ProviderAuthConfig {
                 credentials: vec![CredentialRef::Env("FOO".to_string())],
                 header:      ApiKeyHeaderPolicy::Bearer,
-                scheme:      None,
             })
         );
     }

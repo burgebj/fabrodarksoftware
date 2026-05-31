@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fabro_auth::ApiKeyHeader;
-use fabro_model::{AdapterKind, AuthScheme, Catalog};
+use fabro_model::{AdapterKind, Catalog};
 
 use crate::error::Error;
 use crate::provider::ProviderAdapter;
@@ -39,8 +39,6 @@ pub struct AdapterConfig {
     /// OpenAI-only: project ID.
     pub project_id:    Option<String>,
     pub catalog:       Option<Arc<Catalog>>,
-    /// Selected auth scheme for adapters that support more than one (Bedrock).
-    pub auth_scheme:   Option<fabro_model::AuthScheme>,
 }
 
 impl AdapterConfig {
@@ -55,7 +53,6 @@ impl AdapterConfig {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   None,
         }
     }
 }
@@ -77,7 +74,8 @@ fn apply_primary_auth_header(
             extra_headers.insert(name, value);
             None
         }
-        None => None,
+        // SigV4 is not a static header; only the Bedrock adapter consumes it.
+        Some(ApiKeyHeader::AwsSigv4) | None => None,
     }
 }
 
@@ -208,26 +206,24 @@ fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Erro
         ),
         source:  None,
     })?;
-    let scheme = config.auth_scheme.unwrap_or(AuthScheme::AwsSigv4);
-    let adapter = match scheme {
-        AuthScheme::BedrockApiKey => {
-            let Some(
-                ApiKeyHeader::Bearer(token) | ApiKeyHeader::Custom { value: token, .. },
-            ) = config.auth_header
-            else {
-                return Err(Error::Configuration {
-                    message: format!(
-                        "bedrock provider '{}' uses bedrock_api_key but no credential resolved",
-                        config.provider_id
-                    ),
-                    source:  None,
-                });
-            };
+    // The auth mode is implied by the resolved credential: an `aws_sigv4`
+    // credential signs with the AWS chain; a static token is sent as a bearer
+    // API key.
+    let adapter = match config.auth_header {
+        Some(ApiKeyHeader::AwsSigv4) => providers::BedrockAdapter::new_sigv4(base_url)?,
+        Some(ApiKeyHeader::Bearer(token) | ApiKeyHeader::Custom { value: token, .. }) => {
             providers::BedrockAdapter::new_api_key(token, base_url)?
         }
-        // SigV4 resolves the AWS credential chain lazily on first request, so
-        // the synchronous factory stays sync.
-        AuthScheme::AwsSigv4 => providers::BedrockAdapter::new_sigv4(base_url)?,
+        None => {
+            return Err(Error::Configuration {
+                message: format!(
+                    "bedrock provider '{}' has no resolved credential (configure `aws_sigv4` or \
+                     an API key)",
+                    config.provider_id
+                ),
+                source:  None,
+            });
+        }
     };
     let mut adapter = adapter.with_name(config.provider_id);
     if let Some(catalog) = config.catalog {
@@ -280,7 +276,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   None,
         };
 
         let adapter = build_openai_compatible_adapter(config).unwrap();
@@ -303,7 +298,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   None,
         };
         let adapter = factory_for(AdapterKind::OpenAiCompatible)(config).unwrap();
         assert_eq!(adapter.name(), "kimi");
@@ -329,7 +323,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   None,
         };
 
         let adapter = build_openai_compatible_adapter(config).unwrap();
@@ -362,7 +355,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   None,
         };
 
         let adapter = build_anthropic_adapter(config);
@@ -387,27 +379,25 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   Some(AuthScheme::BedrockApiKey),
         };
         let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
         assert_eq!(adapter.name(), "bedrock");
     }
 
     #[test]
-    fn bedrock_factory_sigv4_mode_defaults_and_builds() {
+    fn bedrock_factory_sigv4_mode_builds() {
         let config = AdapterConfig {
             provider_id:   "bedrock".to_string(),
-            auth_header:   None,
+            // An aws_sigv4 credential resolves to this opaque header marker.
+            auth_header:   Some(ApiKeyHeader::AwsSigv4),
             base_url:      Some("https://bedrock-runtime.eu-west-1.amazonaws.com".to_string()),
             extra_headers: HashMap::new(),
             codex_mode:    false,
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            // No scheme set: defaults to aws_sigv4. Lazy resolution means no AWS
-            // call happens at construction.
-            auth_scheme:   None,
         };
+        // Lazy SigV4 resolution means no AWS call happens at construction.
         let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
         assert_eq!(adapter.name(), "bedrock");
     }
@@ -423,7 +413,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            auth_scheme:   Some(AuthScheme::AwsSigv4),
         };
         let Err(err) = factory_for(AdapterKind::Bedrock)(config) else {
             panic!("expected missing-base_url error");
