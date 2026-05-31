@@ -39,8 +39,6 @@ pub struct AdapterConfig {
     /// OpenAI-only: project ID.
     pub project_id:    Option<String>,
     pub catalog:       Option<Arc<Catalog>>,
-    /// AWS region for region-scoped providers (Bedrock). Ignored by others.
-    pub region:        Option<String>,
     /// Selected auth scheme for adapters that support more than one (Bedrock).
     pub auth_scheme:   Option<fabro_model::AuthScheme>,
 }
@@ -57,7 +55,6 @@ impl AdapterConfig {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        None,
             auth_scheme:   None,
         }
     }
@@ -204,8 +201,11 @@ pub fn factory_for(adapter_kind: AdapterKind) -> AdapterFactory {
 }
 
 fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Error> {
-    let region = config.region.clone().ok_or_else(|| Error::Configuration {
-        message: format!("bedrock provider '{}' requires a region", config.provider_id),
+    let base_url = config.base_url.clone().ok_or_else(|| Error::Configuration {
+        message: format!(
+            "bedrock provider '{}' requires a base_url (the Bedrock runtime endpoint)",
+            config.provider_id
+        ),
         source:  None,
     })?;
     let scheme = config.auth_scheme.unwrap_or(AuthScheme::AwsSigv4);
@@ -223,11 +223,11 @@ fn build_bedrock(config: AdapterConfig) -> Result<Arc<dyn ProviderAdapter>, Erro
                     source:  None,
                 });
             };
-            providers::BedrockAdapter::new_api_key(token, region)?
+            providers::BedrockAdapter::new_api_key(token, base_url)?
         }
         // SigV4 resolves the AWS credential chain lazily on first request, so
         // the synchronous factory stays sync.
-        AuthScheme::AwsSigv4 => providers::BedrockAdapter::new_sigv4_lazy(region)?,
+        AuthScheme::AwsSigv4 => providers::BedrockAdapter::new_sigv4(base_url)?,
     };
     let mut adapter = adapter.with_name(config.provider_id);
     if let Some(catalog) = config.catalog {
@@ -280,7 +280,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        None,
             auth_scheme:   None,
         };
 
@@ -304,7 +303,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        None,
             auth_scheme:   None,
         };
         let adapter = factory_for(AdapterKind::OpenAiCompatible)(config).unwrap();
@@ -331,7 +329,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        None,
             auth_scheme:   None,
         };
 
@@ -365,7 +362,6 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        None,
             auth_scheme:   None,
         };
 
@@ -378,18 +374,19 @@ mod tests {
         );
     }
 
+    const BEDROCK_URL: &str = "https://bedrock-runtime.us-east-1.amazonaws.com";
+
     #[test]
     fn bedrock_factory_api_key_mode() {
         let config = AdapterConfig {
             provider_id:   "bedrock".to_string(),
             auth_header:   Some(ApiKeyHeader::Bearer("tok".to_string())),
-            base_url:      None,
+            base_url:      Some(BEDROCK_URL.to_string()),
             extra_headers: HashMap::new(),
             codex_mode:    false,
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        Some("us-east-1".to_string()),
             auth_scheme:   Some(AuthScheme::BedrockApiKey),
         };
         let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
@@ -401,13 +398,12 @@ mod tests {
         let config = AdapterConfig {
             provider_id:   "bedrock".to_string(),
             auth_header:   None,
-            base_url:      None,
+            base_url:      Some("https://bedrock-runtime.eu-west-1.amazonaws.com".to_string()),
             extra_headers: HashMap::new(),
             codex_mode:    false,
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        Some("eu-west-1".to_string()),
             // No scheme set: defaults to aws_sigv4. Lazy resolution means no AWS
             // call happens at construction.
             auth_scheme:   None,
@@ -417,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_factory_errors_without_region() {
+    fn bedrock_factory_errors_without_base_url() {
         let config = AdapterConfig {
             provider_id:   "bedrock".to_string(),
             auth_header:   None,
@@ -427,13 +423,12 @@ mod tests {
             org_id:        None,
             project_id:    None,
             catalog:       None,
-            region:        None,
             auth_scheme:   Some(AuthScheme::AwsSigv4),
         };
         let Err(err) = factory_for(AdapterKind::Bedrock)(config) else {
-            panic!("expected missing-region error");
+            panic!("expected missing-base_url error");
         };
-        assert!(err.to_string().contains("region"));
+        assert!(err.to_string().contains("base_url"));
     }
 
     #[test]

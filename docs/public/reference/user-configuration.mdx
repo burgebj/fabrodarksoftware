@@ -196,8 +196,7 @@ x-team-secret = { vault = "gateway_team_secret" }
 | `adapter` | string | built-in value | Adapter registry key, such as `"anthropic"`, `"openai"`, `"gemini"`, `"openai_compatible"`, or `"bedrock"`. Required for new providers. |
 | `agent_profile` | `"anthropic"` \| `"openai"` \| `"gemini"` | derived from `adapter` | Agent profile used for project memory, CLI/ACP command selection, and native session routing. Override only when a provider needs profile behavior different from its adapter. |
 | `billing_policy` | `"openai"` \| `"anthropic"` \| `"gemini"` \| `"none"` | derived from `adapter` | Provider-owned billing algorithm for usage estimates. Override for exceptional providers such as local no-billing runtimes. |
-| `base_url` | string | built-in value or adapter runtime default | Provider API base URL. Required for most custom OpenAI-compatible providers. Ignored by `bedrock`, which derives the URL from `region`. |
-| `region` | string | none | AWS region for the `bedrock` adapter. Required for Bedrock; derives the endpoint and the SigV4 signing region. Ignored by other adapters. |
+| `base_url` | string | built-in value or adapter runtime default | Provider API base URL. Required for most custom OpenAI-compatible providers. For `bedrock`, set it to the Bedrock runtime endpoint (`https://bedrock-runtime.<region>.amazonaws.com`); the SigV4 signing region is parsed from it. |
 | `auth` | table | omitted | API-key auth config. Omit the table entirely for providers that need no API key; any `extra_headers` are still attached. |
 | `auth.credentials` | array<string> | required when `auth` present (except `aws_sigv4`) | Ordered credential refs. Accepted forms are `vault:<NAME>` and `env:<NAME>`. Literal secret strings are rejected. May be empty for `bedrock` with `scheme = "aws_sigv4"`. |
 | `auth.header` | `"bearer"` or `{ custom = "Header-Name" }` | `"bearer"` | Primary API-key header policy. Omit when the provider uses a standard bearer token. |
@@ -211,8 +210,9 @@ x-team-secret = { vault = "gateway_team_secret" }
 
 The `bedrock` adapter calls Bedrock's `InvokeModel` API with native Anthropic
 payloads (Anthropic-family models). Bedrock is not configured by default because
-it needs a region, IAM/model-access setup, and model ids specific to your
-account; define the provider and its models in your config.
+it needs a regional endpoint, IAM/model-access setup, and model ids specific to
+your account; define the provider and its models in your config. The signing
+region is taken from `base_url`.
 
 **SigV4 with the AWS credential chain (default, recommended).** Fabro signs each
 request using the standard AWS provider chain — environment variables, EKS IRSA,
@@ -223,7 +223,7 @@ IAM role granting Bedrock access.
 ```toml title="settings.toml"
 [llm.providers.bedrock]
 adapter = "bedrock"
-region = "eu-west-1"
+base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com"
 # auth.scheme defaults to "aws_sigv4"; the auth table can be omitted entirely.
 
 [llm.models."bedrock-claude-sonnet"]
@@ -248,7 +248,7 @@ use a Bedrock API key sent as a bearer token:
 ```toml title="settings.toml"
 [llm.providers.bedrock]
 adapter = "bedrock"
-region = "us-east-1"
+base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
 
 [llm.providers.bedrock.auth]
 scheme = "bedrock_api_key"

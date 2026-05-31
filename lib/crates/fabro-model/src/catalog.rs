@@ -52,10 +52,6 @@ pub struct ProviderCatalogSettings {
     pub api_key_url:    Option<String>,
     #[serde(default)]
     pub base_url:       Option<String>,
-    /// AWS region for region-scoped providers (Bedrock). Derives the base URL
-    /// and the SigV4 signing region. Ignored by other adapters.
-    #[serde(default)]
-    pub region:         Option<String>,
     #[serde(default)]
     pub extra_headers:  Option<HashMap<String, HeaderValueRef>>,
     #[serde(default)]
@@ -489,8 +485,6 @@ pub struct CatalogProvider {
     pub billing_policy: BillingPolicy,
     pub api_key_url:    Option<String>,
     pub base_url:       Option<String>,
-    /// AWS region for region-scoped providers (Bedrock). `None` for others.
-    pub region:         Option<String>,
     pub extra_headers:  HashMap<String, HeaderValueRef>,
     pub priority:       i32,
     pub aliases:        Vec<String>,
@@ -570,8 +564,6 @@ pub enum CatalogBuildError {
     },
     #[error("provider '{provider}' API-key auth must declare at least one credential")]
     EmptyApiKeyCredentials { provider: ProviderId },
-    #[error("bedrock provider '{provider}' requires a region")]
-    BedrockMissingRegion { provider: ProviderId },
     #[error("provider identifier '{identifier}' is declared by both '{first}' and '{second}'")]
     DuplicateProviderIdentifier {
         identifier: String,
@@ -1131,7 +1123,6 @@ fn merge_provider_settings(
         billing_policy: higher.billing_policy.or(fallback.billing_policy),
         api_key_url:    higher.api_key_url.or(fallback.api_key_url),
         base_url:       higher.base_url.or(fallback.base_url),
-        region:         higher.region.or(fallback.region),
         extra_headers:  higher.extra_headers.or(fallback.extra_headers),
         priority:       higher.priority.or(fallback.priority),
         enabled:        higher.enabled.or(fallback.enabled),
@@ -1273,14 +1264,6 @@ fn build_providers(
         let auth = settings.auth.clone();
         validate_provider_auth(&provider_id, auth.as_ref())?;
 
-        // Bedrock is region-scoped: the region derives the base URL and the
-        // SigV4 signing region, so it must be configured.
-        if adapter == AdapterKind::Bedrock && settings.region.is_none() {
-            return Err(CatalogBuildError::BedrockMissingRegion {
-                provider: provider_id,
-            });
-        }
-
         providers.push(CatalogProvider {
             id: provider_id,
             display_name: settings.display_name.clone().unwrap_or_else(|| id.clone()),
@@ -1290,7 +1273,6 @@ fn build_providers(
             billing_policy: settings.billing_policy.unwrap_or(defaults.billing_policy),
             api_key_url: settings.api_key_url.clone(),
             base_url: settings.base_url.clone(),
-            region: settings.region.clone(),
             extra_headers: settings.extra_headers.clone().unwrap_or_default(),
             priority: settings.priority.unwrap_or_default(),
             aliases: settings.aliases.clone().unwrap_or_default(),
@@ -1741,7 +1723,7 @@ mod tests {
     const BEDROCK_SIGV4_LAYER: &str = r#"
 [providers.bedrock]
 adapter = "bedrock"
-region = "eu-west-1"
+base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com"
 
 [providers.bedrock.auth]
 scheme = "aws_sigv4"
@@ -1765,10 +1747,13 @@ reasoning = true
 "#;
 
     #[test]
-    fn provider_parses_region_and_auth_scheme() {
+    fn provider_parses_bedrock_base_url_and_auth_scheme() {
         let catalog = Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).unwrap();
         let provider = catalog.provider(&ProviderId::from("bedrock")).unwrap();
-        assert_eq!(provider.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://bedrock-runtime.eu-west-1.amazonaws.com")
+        );
         assert_eq!(
             provider.auth.as_ref().unwrap().scheme,
             Some(AuthScheme::AwsSigv4)
@@ -1781,22 +1766,6 @@ reasoning = true
     #[test]
     fn sigv4_provider_allows_empty_credentials() {
         assert!(Catalog::from_settings(&minimal_settings(BEDROCK_SIGV4_LAYER)).is_ok());
-    }
-
-    #[test]
-    fn bedrock_provider_requires_region() {
-        let layer = minimal_settings(
-            r#"
-[providers.bedrock]
-adapter = "bedrock"
-
-[providers.bedrock.auth]
-scheme = "aws_sigv4"
-credentials = []
-"#,
-        );
-        let err = Catalog::from_settings(&layer).unwrap_err();
-        assert!(err.to_string().contains("region"), "got: {err}");
     }
 
     // ---- Catalog struct tests ----

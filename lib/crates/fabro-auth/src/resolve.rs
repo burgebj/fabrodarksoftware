@@ -615,7 +615,7 @@ mod tests {
             r#"
 [providers.bedrock]
 adapter = "bedrock"
-region = "eu-west-1"
+base_url = "https://bedrock-runtime.eu-west-1.amazonaws.com"
 
 [providers.bedrock.auth]
 scheme = "aws_sigv4"

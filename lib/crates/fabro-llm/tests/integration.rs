@@ -281,11 +281,10 @@ async fn gemini_multi_turn_cache() {
 #[fabro_macros::e2e_test(live("AWS_BEDROCK_E2E"))]
 async fn bedrock_sigv4_complete() {
     let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+    let base_url = format!("https://bedrock-runtime.{region}.amazonaws.com");
     let model = std::env::var("AWS_BEDROCK_MODEL")
         .unwrap_or_else(|_| "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string());
-    let adapter = BedrockAdapter::new_sigv4(region)
-        .await
-        .expect("SigV4 credential chain should resolve");
+    let adapter = BedrockAdapter::new_sigv4(base_url).expect("valid Bedrock base URL");
     let response = adapter.complete(&make_request(&model)).await.unwrap();
 
     assert!(

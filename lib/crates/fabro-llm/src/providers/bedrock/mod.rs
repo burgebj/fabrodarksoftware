@@ -4,9 +4,10 @@
 //! native Anthropic Messages payloads (built by
 //! [`crate::providers::anthropic::build_anthropic_body`]). Requests are sent
 //! through the shared `fabro-http` client; authentication is either a
-//! long-lived Bedrock API key (bearer token) or AWS SigV4 (added in a later
-//! step). Region is provider-level and derives both the base URL and the
-//! signing region.
+//! long-lived Bedrock API key (bearer token) or AWS SigV4 via the default
+//! credential chain. The signing region is parsed from the configured
+//! `base_url` (the Bedrock runtime endpoint), so no AWS-specific config field
+//! is needed.
 
 mod eventstream;
 mod sigv4;
@@ -29,22 +30,42 @@ use crate::types::{ContentPart, FinishReason, Message, Request, Response, Role, 
 /// AWS error responses carry their error type in the `__type` field.
 const ERROR_CODE_FIELD: &str = "__type";
 
-/// Validate an AWS region string before using it as a URL host component.
+/// Extract the AWS region from a Bedrock runtime base URL.
 ///
-/// Bedrock regions are lowercase `[a-z0-9-]` (e.g. `eu-west-1`); rejecting
-/// anything else prevents injecting unexpected characters into the request URL.
-fn validate_region(region: &str) -> Result<(), Error> {
+/// Bedrock endpoints are `https://bedrock-runtime[-fips].{region}.amazonaws.com`
+/// (and the `.amazonaws.com.cn` partition). The region is needed as an explicit
+/// SigV4 signing parameter, so it is parsed from the configured base URL rather
+/// than carried as a separate AWS-specific config field. The region is also
+/// validated as `[a-z0-9-]` since it ultimately appears in a signed request.
+fn region_from_base_url(base_url: &str) -> Result<String, Error> {
+    let invalid = || Error::Configuration {
+        message: format!(
+            "bedrock base_url '{base_url}' is not a recognized Bedrock runtime endpoint \
+             (expected https://bedrock-runtime[-fips].<region>.amazonaws.com[.cn])"
+        ),
+        source:  None,
+    };
+    let host = base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))
+        .unwrap_or(base_url);
+    let host = host.split('/').next().unwrap_or(host);
+    let rest = host
+        .strip_prefix("bedrock-runtime-fips.")
+        .or_else(|| host.strip_prefix("bedrock-runtime."))
+        .ok_or_else(invalid)?;
+    let region = rest
+        .strip_suffix(".amazonaws.com.cn")
+        .or_else(|| rest.strip_suffix(".amazonaws.com"))
+        .ok_or_else(invalid)?;
     let valid = !region.is_empty()
         && region
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if valid {
-        Ok(())
+        Ok(region.to_string())
     } else {
-        Err(Error::Configuration {
-            message: format!("invalid AWS region '{region}': expected lowercase [a-z0-9-]"),
-            source:  None,
-        })
+        Err(invalid())
     }
 }
 
@@ -52,15 +73,13 @@ fn validate_region(region: &str) -> Result<(), Error> {
 pub(crate) enum BedrockAuth {
     /// Long-lived Bedrock API key, sent as an `Authorization: Bearer` token.
     ApiKey(String),
-    /// SigV4 with an already-resolved signer.
-    Sigv4(Sigv4Signer),
-    /// SigV4 where credentials are resolved from the AWS default chain on first
-    /// use and cached. Lets the synchronous adapter factory defer the async
-    /// chain resolution to request time.
-    Sigv4Lazy(OnceCell<Sigv4Signer>),
+    /// SigV4 signing. The signer is resolved from the AWS default credential
+    /// chain on first use and cached; tests pre-seed the cell with a static
+    /// signer.
+    Sigv4(OnceCell<Sigv4Signer>),
 }
 
-/// Provider adapter for Amazon Bedrock (Anthropic-family models).
+/// Provider adapter for Amazon Bedrock.
 pub struct Adapter {
     provider_name: String,
     region:        String,
@@ -71,53 +90,41 @@ pub struct Adapter {
 }
 
 impl Adapter {
-    fn base_url_for(region: &str) -> String {
-        format!("https://bedrock-runtime.{region}.amazonaws.com")
-    }
-
     /// Construct an adapter that authenticates with a long-lived Bedrock API
-    /// key.
-    pub fn new_api_key(token: impl Into<String>, region: impl Into<String>) -> Result<Self, Error> {
-        let region = region.into();
-        validate_region(&region)?;
-        let base_url = Self::base_url_for(&region);
-        Ok(Self {
-            provider_name: "bedrock".to_string(),
-            region,
-            http: HttpApi::new_optional(None, base_url.clone()),
-            base_url,
-            auth: BedrockAuth::ApiKey(token.into()),
-            catalog: None,
-        })
+    /// key. `base_url` is the Bedrock runtime endpoint; the signing region is
+    /// parsed from it.
+    pub fn new_api_key(
+        token: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Result<Self, Error> {
+        Self::with_auth(base_url, BedrockAuth::ApiKey(token.into()))
     }
 
-    /// Construct an adapter from an already-resolved SigV4 signer (used in
-    /// tests and when credentials are supplied explicitly).
+    /// Construct a SigV4 adapter. Credentials resolve lazily from the AWS
+    /// default chain on the first request, so construction stays synchronous.
+    pub fn new_sigv4(base_url: impl Into<String>) -> Result<Self, Error> {
+        Self::with_auth(base_url, BedrockAuth::Sigv4(OnceCell::new()))
+    }
+
+    /// Construct a SigV4 adapter pre-seeded with a signer (tests / explicit
+    /// credentials).
+    #[cfg(test)]
     pub(crate) fn new_sigv4_with_signer(
-        region: impl Into<String>,
+        base_url: impl Into<String>,
         signer: Sigv4Signer,
     ) -> Result<Self, Error> {
-        Self::with_auth(region, BedrockAuth::Sigv4(signer))
+        let cell = OnceCell::new();
+        cell.set(signer)
+            .map_err(|_| Error::Configuration {
+                message: "sigv4 signer cell already initialized".to_string(),
+                source:  None,
+            })?;
+        Self::with_auth(base_url, BedrockAuth::Sigv4(cell))
     }
 
-    /// Construct a SigV4 adapter that resolves credentials from the AWS default
-    /// chain lazily, on the first request. The factory uses this so it can stay
-    /// synchronous.
-    pub fn new_sigv4_lazy(region: impl Into<String>) -> Result<Self, Error> {
-        Self::with_auth(region, BedrockAuth::Sigv4Lazy(OnceCell::new()))
-    }
-
-    /// Construct a SigV4 adapter, resolving the AWS default credential chain
-    /// immediately.
-    pub async fn new_sigv4(region: impl Into<String>) -> Result<Self, Error> {
-        let signer = Sigv4Signer::from_default_chain().await?;
-        Self::new_sigv4_with_signer(region, signer)
-    }
-
-    fn with_auth(region: impl Into<String>, auth: BedrockAuth) -> Result<Self, Error> {
-        let region = region.into();
-        validate_region(&region)?;
-        let base_url = Self::base_url_for(&region);
+    fn with_auth(base_url: impl Into<String>, auth: BedrockAuth) -> Result<Self, Error> {
+        let base_url = base_url.into();
+        let region = region_from_base_url(&base_url)?;
         Ok(Self {
             provider_name: "bedrock".to_string(),
             region,
@@ -181,8 +188,7 @@ impl Adapter {
             .header("content-type", "application/json");
         match &self.auth {
             BedrockAuth::ApiKey(token) => Ok(req.bearer_auth(token).body(body_bytes)),
-            BedrockAuth::Sigv4(signer) => signer.sign_post(req, &self.region, &url, &body_bytes),
-            BedrockAuth::Sigv4Lazy(cell) => {
+            BedrockAuth::Sigv4(cell) => {
                 let signer = cell.get_or_try_init(Sigv4Signer::from_default_chain).await?;
                 signer.sign_post(req, &self.region, &url, &body_bytes)
             }
@@ -409,19 +415,31 @@ mod tests {
         }
     }
 
+    const US_EAST: &str = "https://bedrock-runtime.us-east-1.amazonaws.com";
+
     #[test]
-    fn base_url_is_derived_from_region() {
-        let adapter = Adapter::new_api_key("tok", "eu-west-1").unwrap();
+    fn region_parsed_from_base_url() {
         assert_eq!(
-            adapter.base_url,
-            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+            region_from_base_url("https://bedrock-runtime.eu-west-1.amazonaws.com").unwrap(),
+            "eu-west-1"
         );
-        assert_eq!(adapter.region, "eu-west-1");
+        assert_eq!(
+            region_from_base_url("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com")
+                .unwrap(),
+            "us-gov-west-1"
+        );
+        assert_eq!(
+            region_from_base_url("https://bedrock-runtime.cn-north-1.amazonaws.com.cn").unwrap(),
+            "cn-north-1"
+        );
+        let adapter = Adapter::new_api_key("tok", US_EAST).unwrap();
+        assert_eq!(adapter.region, "us-east-1");
+        assert_eq!(adapter.base_url, US_EAST);
     }
 
     #[test]
     fn invoke_url_uses_model_id_and_action() {
-        let adapter = Adapter::new_api_key("tok", "us-east-1").unwrap();
+        let adapter = Adapter::new_api_key("tok", US_EAST).unwrap();
         assert_eq!(
             adapter.invoke_url("anthropic.claude-sonnet-4-6", false),
             "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4-6/invoke"
@@ -433,10 +451,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_region() {
-        assert!(Adapter::new_api_key("tok", "eu/west").is_err());
-        assert!(Adapter::new_api_key("tok", "EU-WEST-1").is_err());
+    fn rejects_non_bedrock_base_url() {
+        assert!(Adapter::new_api_key("tok", "https://example.com/v1").is_err());
+        // A bare region is not a valid endpoint URL.
+        assert!(Adapter::new_api_key("tok", "us-east-1").is_err());
         assert!(Adapter::new_api_key("tok", "").is_err());
+        // Region segment must be [a-z0-9-].
+        assert!(Adapter::new_api_key("tok", "https://bedrock-runtime.US-EAST-1.amazonaws.com").is_err());
     }
 
     #[tokio::test]
@@ -455,7 +476,7 @@ mod tests {
             }));
         });
 
-        let mut adapter = Adapter::new_api_key("test-token", "us-east-1").unwrap();
+        let mut adapter = Adapter::new_api_key("test-token", US_EAST).unwrap();
         adapter.base_url = server.base_url();
 
         let resp = adapter
@@ -499,7 +520,7 @@ mod tests {
                 .body(body_bytes);
         });
 
-        let mut adapter = Adapter::new_api_key("tok", "us-east-1").unwrap();
+        let mut adapter = Adapter::new_api_key("tok", US_EAST).unwrap();
         adapter.base_url = server.base_url();
 
         let mut stream = adapter
@@ -542,7 +563,7 @@ mod tests {
 
         // Static signer avoids needing real AWS credentials in the test.
         let signer = Sigv4Signer::from_static("AKID", "SECRET", None);
-        let mut adapter = Adapter::new_sigv4_with_signer("us-east-1", signer).unwrap();
+        let mut adapter = Adapter::new_sigv4_with_signer(US_EAST, signer).unwrap();
         adapter.base_url = server.base_url();
 
         let resp = adapter
@@ -565,7 +586,7 @@ mod tests {
             }));
         });
 
-        let mut adapter = Adapter::new_api_key("tok", "us-east-1").unwrap();
+        let mut adapter = Adapter::new_api_key("tok", US_EAST).unwrap();
         adapter.base_url = server.base_url();
 
         let err = adapter
