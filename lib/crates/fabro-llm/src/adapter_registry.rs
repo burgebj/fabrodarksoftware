@@ -74,7 +74,8 @@ fn apply_primary_auth_header(
             extra_headers.insert(name, value);
             None
         }
-        None => None,
+        // SigV4 is not a static header; only the Bedrock adapter consumes it.
+        Some(ApiKeyHeader::AwsSigv4) | None => None,
     }
 }
 
@@ -193,6 +194,8 @@ pub fn factory_for(adapter_kind: AdapterKind) -> AdapterFactory {
         AdapterKind::OpenAi => build_openai,
         AdapterKind::Gemini => build_gemini,
         AdapterKind::OpenAiCompatible => build_openai_compatible,
+        // Bedrock-specific construction lives in the bedrock module.
+        AdapterKind::Bedrock => providers::bedrock::build,
     }
 }
 
@@ -328,6 +331,60 @@ mod tests {
             adapter.http.default_headers.get("x-portkey-api-key"),
             Some(&"resolved-portkey-key".to_string()),
         );
+    }
+
+    const BEDROCK_URL: &str = "https://bedrock-runtime.us-east-1.amazonaws.com";
+
+    #[test]
+    fn bedrock_factory_api_key_mode() {
+        let config = AdapterConfig {
+            provider_id:   "bedrock".to_string(),
+            auth_header:   Some(ApiKeyHeader::Bearer("tok".to_string())),
+            base_url:      Some(BEDROCK_URL.to_string()),
+            extra_headers: HashMap::new(),
+            codex_mode:    false,
+            org_id:        None,
+            project_id:    None,
+            catalog:       None,
+        };
+        let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
+        assert_eq!(adapter.name(), "bedrock");
+    }
+
+    #[test]
+    fn bedrock_factory_sigv4_mode_builds() {
+        let config = AdapterConfig {
+            provider_id:   "bedrock".to_string(),
+            // An aws_sigv4 credential resolves to this opaque header marker.
+            auth_header:   Some(ApiKeyHeader::AwsSigv4),
+            base_url:      Some("https://bedrock-runtime.eu-west-1.amazonaws.com".to_string()),
+            extra_headers: HashMap::new(),
+            codex_mode:    false,
+            org_id:        None,
+            project_id:    None,
+            catalog:       None,
+        };
+        // Lazy SigV4 resolution means no AWS call happens at construction.
+        let adapter = factory_for(AdapterKind::Bedrock)(config).unwrap();
+        assert_eq!(adapter.name(), "bedrock");
+    }
+
+    #[test]
+    fn bedrock_factory_errors_without_base_url() {
+        let config = AdapterConfig {
+            provider_id:   "bedrock".to_string(),
+            auth_header:   None,
+            base_url:      None,
+            extra_headers: HashMap::new(),
+            codex_mode:    false,
+            org_id:        None,
+            project_id:    None,
+            catalog:       None,
+        };
+        let Err(err) = factory_for(AdapterKind::Bedrock)(config) else {
+            panic!("expected missing-base_url error");
+        };
+        assert!(err.to_string().contains("base_url"));
     }
 
     #[test]

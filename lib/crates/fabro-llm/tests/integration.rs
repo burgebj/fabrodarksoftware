@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use fabro_llm::error::ProviderErrorKind;
 use fabro_llm::provider::ProviderAdapter;
-use fabro_llm::providers::{AnthropicAdapter, GeminiAdapter, OpenAiAdapter};
+use fabro_llm::providers::{AnthropicAdapter, BedrockAdapter, GeminiAdapter, OpenAiAdapter};
 use fabro_llm::types::{FinishReason, Message, Request};
 use fabro_model::Catalog;
 use fabro_static::EnvVars;
@@ -272,4 +272,25 @@ async fn gemini_multi_turn_cache() {
     let api_key = std::env::var(EnvVars::GEMINI_API_KEY).expect("GEMINI_API_KEY must be set");
     let adapter = GeminiAdapter::new(api_key);
     run_multi_turn_cache_test(&adapter, "gemini-2.5-flash", 0.5, Some(0.0)).await;
+}
+
+// Opt-in only: set `AWS_BEDROCK_E2E=1` plus working AWS credentials (env vars,
+// profile, or instance/IRSA role) with Bedrock model access. `AWS_REGION` and
+// `AWS_BEDROCK_MODEL` select the region and the Bedrock model id to call. Never
+// runs in the default (twin) profile.
+#[fabro_macros::e2e_test(live("AWS_BEDROCK_E2E"))]
+async fn bedrock_sigv4_complete() {
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
+    let base_url = format!("https://bedrock-runtime.{region}.amazonaws.com");
+    let model = std::env::var("AWS_BEDROCK_MODEL")
+        .unwrap_or_else(|_| "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string());
+    let adapter = BedrockAdapter::new_sigv4(base_url).expect("valid Bedrock base URL");
+    let response = adapter.complete(&make_request(&model)).await.unwrap();
+
+    assert!(
+        !response.text().is_empty(),
+        "response text should not be empty"
+    );
+    assert_eq!(response.provider, "bedrock");
+    assert!(response.usage.output_tokens > 0);
 }
