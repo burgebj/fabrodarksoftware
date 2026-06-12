@@ -22,7 +22,7 @@ use super::size::Size;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunNamespace {
     pub goal:          Option<RunGoal>,
-    pub working_dir:   Option<InterpString>,
+    pub working_dir:   Option<String>,
     pub metadata:      HashMap<String, String>,
     pub inputs:        HashMap<String, toml::Value>,
     pub model:         RunModelSettings,
@@ -82,16 +82,12 @@ impl RunNamespace {
         F: FnMut(&str) -> Option<String>,
     {
         substitute_goal(&mut self.goal, &mut lookup)?;
-        substitute_option(&mut self.working_dir, &mut lookup)?;
         substitute_string_map(&mut self.metadata, &mut lookup)?;
-        substitute_option(&mut self.model.provider, &mut lookup)?;
-        substitute_option(&mut self.model.name, &mut lookup)?;
+        // run.working_dir, run.model.provider/name, and run.git.author.* were
+        // demoted to plain `String` and removed from this pass (D2/D11):
+        // values stay literal.
         substitute_option_string(&mut self.model.controls.reasoning_effort, &mut lookup)?;
         substitute_option_string(&mut self.model.controls.speed, &mut lookup)?;
-        if let Some(author) = &mut self.git.author {
-            substitute_option(&mut author.name, &mut lookup)?;
-            substitute_option(&mut author.email, &mut lookup)?;
-        }
         substitute_string_vec(&mut self.checkpoint.exclude_globs, &mut lookup)?;
         substitute_environment(&mut self.environment, &mut lookup)?;
         substitute_map(&mut self.environment.env, &mut lookup)?;
@@ -107,8 +103,8 @@ impl RunNamespace {
             substitute_option(&mut slack.channel, &mut lookup)?;
         }
         substitute_map(&mut self.integrations.github.permissions, &mut lookup)?;
-        substitute_option(&mut self.scm.owner, &mut lookup)?;
-        substitute_option(&mut self.scm.repository, &mut lookup)?;
+        // run.scm.owner/repository were demoted and removed from this pass
+        // (D2): values stay literal.
         substitute_string_vec(&mut self.prepare.commands, &mut lookup)?;
         for mcp in self.agent.mcps.values_mut() {
             substitute_string(&mut mcp.name, &mut lookup)?;
@@ -182,9 +178,7 @@ where
     if !may_reference_variable(value) {
         return Ok(());
     }
-    if InterpString::parse(value).references(Namespace::Vars) {
-        *value = InterpString::substitute_variables_in_str(value, lookup)?;
-    }
+    *value = InterpString::substitute_variables_in_str(value, lookup)?;
     Ok(())
 }
 
@@ -323,7 +317,6 @@ mod run_namespace_variable_substitution_tests {
             goal: Some(RunGoal::Inline(InterpString::parse(
                 "deploy {{ vars.ENV }} in {{ env.REGION }}",
             ))),
-            working_dir: Some(InterpString::parse("/workspace/{{ vars.ENV }}")),
             prepare: RunPrepareSettings {
                 commands:   vec!["echo {{ vars.ENV }} {{ env.REGION }}".to_string()],
                 timeout_ms: 1_000,
@@ -382,10 +375,6 @@ mod run_namespace_variable_substitution_tests {
             goal_source,
             Some("deploy prod in {{ env.REGION }}".to_string())
         );
-        assert_eq!(
-            run.working_dir.as_ref().map(InterpString::as_source),
-            Some("/workspace/prod".to_string())
-        );
         assert_eq!(run.prepare.commands, vec![
             "echo prod {{ env.REGION }}".to_string()
         ]);
@@ -410,6 +399,50 @@ mod run_namespace_variable_substitution_tests {
             }
             other => panic!("expected http hook type, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn demoted_fields_do_not_interpolate() {
+        // Demoted fields (run.working_dir, run.model.*, run.git.author.*,
+        // run.scm.owner/repository) were removed from the vars pass (D2/D11):
+        // `{{ vars.* }}` and `{{ env.* }}` stay literal even when a value is
+        // available.
+        let mut run = RunNamespace {
+            working_dir: Some("/workspace/{{ vars.ENV }}".to_string()),
+            model: super::RunModelSettings {
+                provider: Some("{{ vars.PROVIDER }}".to_string()),
+                name: Some("{{ vars.MODEL }}".to_string()),
+                ..super::RunModelSettings::default()
+            },
+            git: super::RunGitSettings {
+                author: Some(super::GitAuthorSettings {
+                    name:  Some("{{ vars.AUTHOR }}".to_string()),
+                    email: Some("{{ env.EMAIL }}".to_string()),
+                }),
+            },
+            scm: super::RunScmSettings {
+                owner: Some("{{ vars.OWNER }}".to_string()),
+                repository: Some("{{ env.REPO }}".to_string()),
+                ..super::RunScmSettings::default()
+            },
+            ..RunNamespace::default()
+        };
+
+        // Even with every variable available, demoted fields stay literal.
+        run.substitute_variables(|_| Some("SUBSTITUTED".to_string()))
+            .unwrap();
+
+        assert_eq!(
+            run.working_dir.as_deref(),
+            Some("/workspace/{{ vars.ENV }}")
+        );
+        assert_eq!(run.model.provider.as_deref(), Some("{{ vars.PROVIDER }}"));
+        assert_eq!(run.model.name.as_deref(), Some("{{ vars.MODEL }}"));
+        let author = run.git.author.as_ref().unwrap();
+        assert_eq!(author.name.as_deref(), Some("{{ vars.AUTHOR }}"));
+        assert_eq!(author.email.as_deref(), Some("{{ env.EMAIL }}"));
+        assert_eq!(run.scm.owner.as_deref(), Some("{{ vars.OWNER }}"));
+        assert_eq!(run.scm.repository.as_deref(), Some("{{ env.REPO }}"));
     }
 
     #[test]
@@ -576,8 +609,8 @@ pub enum RunGoal {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunModelSettings {
-    pub provider:  Option<InterpString>,
-    pub name:      Option<InterpString>,
+    pub provider:  Option<String>,
+    pub name:      Option<String>,
     pub fallbacks: Vec<ModelRef>,
     /// Run-level default values for typed model controls
     /// (`reasoning_effort`, `speed`). Node and style attributes still win
@@ -599,8 +632,8 @@ pub struct RunGitSettings {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GitAuthorSettings {
-    pub name:  Option<InterpString>,
-    pub email: Option<InterpString>,
+    pub name:  Option<String>,
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1214,8 +1247,8 @@ impl HookDefinition {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunScmSettings {
     pub provider:   Option<String>,
-    pub owner:      Option<InterpString>,
-    pub repository: Option<InterpString>,
+    pub owner:      Option<String>,
+    pub repository: Option<String>,
     pub github:     Option<ScmGitHubSettings>,
 }
 

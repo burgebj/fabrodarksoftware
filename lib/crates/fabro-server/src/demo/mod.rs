@@ -1785,10 +1785,10 @@ mod runs {
                 goal: Some(RunGoal::Inline(InterpString::parse(
                     "Add rate limiting to auth endpoints",
                 ))),
-                working_dir: Some(InterpString::parse("/workspace/api-server")),
+                working_dir: Some("/workspace/api-server".to_string()),
                 model: RunModelSettings {
-                    provider: Some(InterpString::parse("anthropic")),
-                    name: Some(InterpString::parse("claude-opus-4-6")),
+                    provider: Some("anthropic".to_string()),
+                    name: Some("claude-opus-4-6".to_string()),
                     ..RunModelSettings::default()
                 },
                 prepare: RunPrepareSettings {
